@@ -1803,10 +1803,13 @@ def make_doctor_tools(agent) -> list:
         if isinstance(cd, dict):
             cleared = len(cd)
             cd.clear()
-        # 斐波那契退避：同步清 per-key 实际冷却时长（否则残留陈旧项）
+        # 斐波那契退避：同步清 per-key 实际冷却时长 + 连败数列（修复后从头起算，不清则白等冷却）
         cds = getattr(llm, "_cooldown_sec_by_key", None)
         if isinstance(cds, dict):
             cds.clear()
+        stk = getattr(llm, "_fail_streak_by_key", None)
+        if isinstance(stk, dict):
+            stk.clear()
         try:
             r = target.resume_interrupted()
         except Exception as e:

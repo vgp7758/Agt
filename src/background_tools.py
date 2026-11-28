@@ -196,6 +196,107 @@ def make_background_tools(agent) -> list:
         """[旧名别名] 见 service_stdin。"""
         return service_stdin(name, message)
 
+    def wait_until(condition: str, timeout: float = 120.0, interval: float = 1.0) -> str:
+        """阻塞轮询直到 condition 为真（返回"满足"+耗时+现场快照），或超时（返回"超时"+现场快照）。
+        condition 是一段 Python 布尔表达式，跑在受限沙箱（无 builtins）里，只能用下面白名单：
+          后台任务：task_done(id) / task_finished(id) 是否完成、task_running(id) 是否运行中、
+                    task_rc(id) 返回码(未完成=None)、task_output(id) 全部输出串、
+                    task_tail(id, n=20) 尾部输出、task_lines(id) 输出行数、task_count() 任务数；
+          服务日志：service_log(name, lines=50) 日志串、service_has(name, pattern, lines=200) 正则命中；
+          文件：    file_text(path, limit=20000) 内容、file_has(path, pattern) 正则命中、file_exists(path)；
+          通用：    matches(pattern, text) 正则命中、has(pattern, text) 同义、len/int/float/str/bool/abs/min/max/round、
+                    now() 时间戳、elapsed() 本次已等秒数。
+        例：task_done("bg_123") and "完成" in task_output("bg_123")；
+            service_has("web", "READY|listen")；file_has("result.txt", "SUCCESS")；
+            task_rc("bg_1") == 0；len(task_output("bg_1")) > 100。
+        ⚠️ 本工具会占住当前线程最多 timeout 秒——适合"同一轮里同步拿结果再往下做"；
+        若只是想事后知道任务跑完，run_python/run_shell 完成时会【自动推通知】，不必轮询。
+        表达式写错（语法/未知函数）立即报错返回，不会傻等到超时。"""
+        import re as _re
+        import time as _t
+        from pathlib import Path as _Path
+
+        def _tasks():
+            try:
+                from real_tools import _bg_tasks
+                return _bg_tasks
+            except Exception:
+                return {}
+
+        def _task(task_id):
+            return _tasks().get(str(task_id))
+
+        def _out(task_id):
+            t = _task(task_id)
+            return "".join(t.get("output", [])) if t else ""
+
+        def _logs(name, lines=50):
+            try:
+                return svc.logs(str(name), int(lines))
+            except Exception:
+                return ""
+
+        def _file_text(path, limit=20000):
+            try:
+                p = _Path(str(path)).expanduser()
+                return p.read_text(encoding="utf-8", errors="replace")[:int(limit)] if p.is_file() else ""
+            except Exception:
+                return ""
+
+        _t0 = _t.time()
+        sandbox = {
+            "task_done": lambda i: bool((_task(i) or {}).get("finished")),
+            "task_finished": lambda i: bool((_task(i) or {}).get("finished")),
+            "task_running": lambda i: not bool((_task(i) or {}).get("finished")),
+            "task_rc": lambda i: (_task(i) or {}).get("returncode"),
+            "task_output": _out,
+            "task_tail": lambda i, n=20: _out(i)[-int(n):],
+            "task_lines": lambda i: len((_task(i) or {}).get("output", [])),
+            "task_count": lambda: len(_tasks()),
+            "service_log": _logs,
+            "service_has": lambda name, pat, lines=200: bool(_re.search(str(pat), _logs(name, lines))),
+            "file_text": _file_text,
+            "file_has": lambda path, pat: bool(_re.search(str(pat), _file_text(path))),
+            "file_exists": lambda path: _Path(str(path)).expanduser().exists(),
+            "matches": lambda pat, text: bool(_re.search(str(pat), str(text))),
+            "has": lambda pat, text: bool(_re.search(str(pat), str(text))),
+            "len": len, "int": int, "float": float, "str": str, "bool": bool,
+            "abs": abs, "min": min, "max": max, "round": round,
+            "now": _t.time, "elapsed": lambda: _t.time() - _t0,
+        }
+        cond = str(condition or "").strip()
+        if not cond:
+            return "[wait_until] condition 为空。示例：task_done(\"bg_123\") and \"完成\" in task_output(\"bg_123\")"
+        try:
+            timeout = max(0.0, float(timeout))
+            interval = max(0.1, min(float(interval), 5.0))
+        except Exception:
+            return "[wait_until] timeout/interval 必须是数字（秒）"
+
+        def _snapshot():
+            rows = []
+            for bid, t in _tasks().items():
+                state = "完成" if t.get("finished") else "运行中"
+                rows.append(f"{bid} [{t.get('name')}] {state} rc={t.get('returncode')} 输出{len(t.get('output', []))}行")
+            return "; ".join(rows) or "无后台任务"
+
+        _last = None
+        while True:
+            try:
+                val = eval(cond, {"__builtins__": {}}, sandbox)
+            except Exception as e:
+                return (f"[wait_until] 表达式求值失败：{type(e).__name__}: {e}\n"
+                        f"condition={cond!r}\n可用函数：task_done/task_running/task_rc/task_output/task_tail/task_lines/task_count、"
+                        "service_log/service_has、file_text/file_has/file_exists、matches/has、len/int/str/bool、elapsed()")
+            _last = val
+            if val:
+                return (f"[wait_until] ✅ 条件满足（等待 {_t.time()-_t0:.1f}s）：{cond}\n"
+                        f"现场：{_snapshot()}")
+            if _t.time() - _t0 >= timeout:
+                return (f"[wait_until] ⏰ 超时 {timeout:.0f}s，条件仍为 False（最后求值={_last!r}）：{cond}\n"
+                        f"现场：{_snapshot()}")
+            _t.sleep(interval)
+
     def service_watch(name: str) -> str:
         """把当前实例加入某后台服务的监听名单（用户提案 2026-10-16）：服务退出时通知
         多播给所有监听者。默认谁启的服务谁监听（start_service 自动登记启动者）——
@@ -209,6 +310,15 @@ def make_background_tools(agent) -> list:
 
     return [Tool(start_service), Tool(stop_service), Tool(list_services),
             Tool(service_logs), Tool(service_stdin), Tool(check_bg_task),
+            Tool(wait_until, param_descriptions={
+                "condition": ("Python 布尔表达式（受限沙箱）。可用：task_done(id)/task_running(id)/task_rc(id)/"
+                              "task_output(id)/task_tail(id,n)/task_lines(id)/task_count()、"
+                              "service_log(name,lines)/service_has(name,正则)、file_text(path)/file_has(path,正则)/file_exists(path)、"
+                              "matches(正则,文本)/has(正则,文本)、len/int/float/str/bool、elapsed()。"
+                              "例：task_done('bg_123') and '完成' in task_output('bg_123')"),
+                "timeout": "最长等待秒数（默认 120；超时返回现场快照，不抛错）",
+                "interval": "轮询间隔秒（默认 1，范围 0.1~5）",
+            }),
             Tool(service_watch), Tool(service_unwatch),
             Tool(send_to_service, hidden=True),
             Tool(add_schedule,

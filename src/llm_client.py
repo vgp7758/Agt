@@ -475,7 +475,10 @@ class LLMClient:
         self._cooldown_seconds: float = 300.0            # temp_ban 预折旧基准 / 无动态记录时的回退窗口
         self._cooldown_base_seconds: float = COOLDOWN_BASE_SECS  # 斐波那契首项（30s）
         self._cooldown_max_seconds: float = COOLDOWN_MAX_SECS    # 斐波那契封顶（900s=15min）
-        self._consecutive_failures: int = 0             # 连续失败次数（成功清零 → 数列重置）
+        # 斐波那契连败计数（2026-11-28 修正）：按 model+token 签名【独立】计——
+        # 原全局单值被回退链上任意 provider 的成功清零：reset 策略每轮「主模型失败→备用成功」
+        # 就把主模型退避进度抹掉，永远停在 30s。现改为每个 key 自己失败才 +1、自己成功才清零。
+        self._fail_streak_by_key: dict[str, int] = {}
         # 跨调用失败历史（doctor 2026-11-12 诊断建议）：last_failures 每次调用入口清零，冷却窗内
         # 的后续调用只剩 cooldown 记录、真实首败原因丢失——raise 时无从带回诊断线索。这里滚动
         # 保留最近 50 条真实失败（不含冷却跳过），供"回退链不可用"错误消息/doctor 派单引用。
@@ -1169,10 +1172,11 @@ class LLMClient:
             try:
                 resp = self._chat_inner(messages, **overrides)
                 # 成功！清除该 provider+token 的冷却态（恢复即可用）
-                # 斐波那契退避：调用成功 → 连续失败计数清零，下次失败从 30s 重新起算
+                # 斐波那契退避：只清【该 key】的连败计数——回退链上别的 provider 成功
+                # 不动本 key 的退避进度（reset 策略下每轮主模型失败时才能持续爬升）
                 self._provider_cooldown.pop(ck, None)
                 self._cooldown_sec_by_key.pop(ck, None)
-                self._consecutive_failures = 0
+                self._fail_streak_by_key.pop(ck, None)
                 if len(self.api_tokens) > 1 and self.token_rotate:
                     self._rotate_token()
                 if (self.reasoning_completer and (resp.reasoning or "").strip()
@@ -1217,9 +1221,10 @@ class LLMClient:
                 # 其它失败 → 记录冷却（model+token 签名）
                 # 401/403/404（鉴权/配额/模型不存在）也走回退（2026-09-08 用户调试 flatkey 余额 403 直接炸轮的根因）：
                 # 该 provider 不可用不代表链上其它也不可用——冷却后切下一个，保证会话不断
-                # 斐波那契退避：连续失败次数 +1 → 该 key 的实际冷却秒数（成功后清零重来）
-                self._consecutive_failures += 1
-                _fail_cd = self._cooldown_for(self._consecutive_failures)
+                # 斐波那契退避：该 key 的连败次数 +1 → 实际冷却秒数（仅该 key 成功才清零）
+                _streak = self._fail_streak_by_key.get(ck, 0) + 1
+                self._fail_streak_by_key[ck] = _streak
+                _fail_cd = self._cooldown_for(_streak)
                 self._provider_cooldown[ck] = time.time()
                 self._cooldown_sec_by_key[ck] = _fail_cd
                 try:
@@ -1244,10 +1249,10 @@ class LLMClient:
                 if isinstance(e, (PermissionDeniedError, AuthenticationError, NotFoundError)):
                     _LOG.warning("provider %s 鉴权/配额/模型错误（%s），冷却 %ds 并回退（连续失败第%d次）：%s",
                                  ck, getattr(e, "status_code", "?"), _fail_cd,
-                                 self._consecutive_failures, str(e)[:200])
+                                 _streak, str(e)[:200])
                 else:
                     _LOG.warning("provider %s 失败，进入 %ds 冷却（连续失败第%d次）：%s%s",
-                                 ck, _fail_cd, self._consecutive_failures, type(e).__name__,
+                                 ck, _fail_cd, _streak, type(e).__name__,
                                  (f"（超时阶段：{_stg}）" if _stg else ""))
                 _advance(str(e))
 

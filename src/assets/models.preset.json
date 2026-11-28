@@ -325,6 +325,25 @@
       "brief": "全球最大聚合网关：一把 key 400+ 前沿模型",
       "recharge_url": "https://openrouter.ai/credits"
     },
+    "tokenhub": {
+      "base_url": "https://tokenhub.tencentmaas.com/v1/",
+      "register_url": "https://console.cloud.tencent.com/maas",
+      "api_tokens": [
+        "require an key"
+      ],
+      "desc": "腾讯云大模型服务平台 TokenHub——混元 Hy Token Plan 等模型，OpenAI 兼容端点，国内低延迟",
+      "models": {
+        "hy4-flash": {
+          "model": "hy4-flash",
+          "thinking": true,
+          "vision": true,
+          "desc": "混元 4 Flash（Hy Token Plan）——干活利索不绕弯，常规任务省 token"
+        }
+      },
+      "icon": "🐧",
+      "brief": "腾讯混元 Hy Token Plan，国内直连低延迟",
+      "recharge_url": "https://console.cloud.tencent.com/maas"
+    },
     "flatkey": {
       "base_url": "https://router.flatkey.ai/v1",
       "register_url": "https://console.flatkey.ai/sign-up?aff=OboV",

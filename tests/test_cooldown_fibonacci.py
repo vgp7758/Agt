@@ -31,7 +31,7 @@ def bare():
     o._cooldown_seconds = 300.0
     o._cooldown_base_seconds = lc.COOLDOWN_BASE_SECS
     o._cooldown_max_seconds = lc.COOLDOWN_MAX_SECS
-    o._consecutive_failures = 0
+    o._fail_streak_by_key = {}
     return o
 
 
@@ -64,25 +64,43 @@ o._provider_cooldown["legacy:tok"] = time.time()
 chk("无 per-key 记录回退全局 300s（兼容旧写入/temp_ban）",
     299 <= o._cooldown_remain("legacy:tok") <= 300)
 
-print("== 4. 连续失败累加 + 成功清零（直接驱动循环内部逻辑）==")
+print("== 4. 按 key 独立累加 + 该 key 成功才清零 ==")
 o = bare()
-# 模拟失败写入（与 _chat_inner except 分支同构）
-def fail_once(key):
-    o._consecutive_failures += 1
-    cd = o._cooldown_for(o._consecutive_failures)
-    o._provider_cooldown[key] = time.time()
-    o._cooldown_sec_by_key[key] = cd
+def fail_once(key, inst=None):
+    inst = inst or o
+    n = inst._fail_streak_by_key.get(key, 0) + 1
+    inst._fail_streak_by_key[key] = n
+    cd = inst._cooldown_for(n)
+    inst._provider_cooldown[key] = time.time()
+    inst._cooldown_sec_by_key[key] = cd
     return cd
+def succeed(key, inst=None):
+    inst = inst or o
+    inst._provider_cooldown.pop(key, None)
+    inst._cooldown_sec_by_key.pop(key, None)
+    inst._fail_streak_by_key.pop(key, None)
 
-seq = [fail_once(f"m{i}:tok") for i in range(5)]
-chk("五次连续失败冷却 30/60/90/150/240", seq == [30, 60, 90, 150, 240], str(seq))
-chk("计数累加到 5", o._consecutive_failures == 5)
-# 模拟成功（与成功分支同构）
-o._provider_cooldown.clear(); o._cooldown_sec_by_key.clear(); o._consecutive_failures = 0
-chk("成功后计数归零", o._consecutive_failures == 0)
-chk("重置后首次失败回到 30s", fail_once("again:tok") == 30)
+seq = [fail_once("main:tok") for _ in range(5)]
+chk("主模型五次失败冷却 30/60/90/150/240", seq == [30, 60, 90, 150, 240], str(seq))
+chk("主模型连败计数=5", o._fail_streak_by_key["main:tok"] == 5)
 
-print("== 5. temp_ban 兼容：动态退避不污染预折旧窗口 ==")
+print("== 5. reset 策略回归：备用模型成功不清主模型退避进度 ==")
+o2 = bare()
+# 模拟 reset 策略连续 4 轮：每轮「主模型失败 → 备用模型成功收尾」
+round_cds = []
+for _ in range(4):
+    round_cds.append(fail_once("main:tok", o2))
+    succeed("backup:tok", o2)      # 备用成功——旧实现在这里把全局计数清零，导致永远 30s
+chk("4 轮主模型退避 30/60/90/150 持续爬升（旧实现会全是30）",
+    round_cds == [30, 60, 90, 150], str(round_cds))
+chk("备用模型连败计数始终为 0（只成功过）", "backup:tok" not in o2._fail_streak_by_key)
+# 只有主模型自己成功才清自己的数列
+succeed("main:tok", o2)
+chk("主模型成功后自己的计数清零", "main:tok" not in o2._fail_streak_by_key)
+chk("主模型清零后首次失败回到 30s", fail_once("main:tok", o2) == 30)
+chk("备用模型失败仍独立从 30s 起算", fail_once("backup:tok", o2) == 30)
+
+print("== 6. temp_ban 兼容：动态退避不污染预折旧窗口 ==")
 o = bare()
 # 一个过期的旧冷却 + 残留的 per-key 时长（模拟动态退避留下的陈旧项）
 o._provider_cooldown["moss:tok"] = time.time() - 1000

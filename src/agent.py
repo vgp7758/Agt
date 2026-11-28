@@ -2749,6 +2749,18 @@ class Agent:
     def _chat_msgs(self) -> list:
         """构造喂给 LLM 的消息：session 上下文 + 排空 hook 旁注 + before_answer 重做草稿（临时 assistant 续接）。
         排空（清空 _hook_notes）保证一次注入只喂一次，重试 chat 二次调用时已空，天然不重复注入。"""
+        # ★ reset 切回前移到投影装配之前（2026-11-29 20048 basalt 实锤）：回退策略 reset 的
+        # 切回链首此前发生在 llm.chat() 内部——那时投影已按上一个 provider 的窗口装配完成，
+        # 链首窗口更小时（basalt 200k vs proxy 400k）原样发出去就是超窗 400/502；切回钩子
+        # 触发的重定型只对下一步生效，而下一步开始前又会回退、窗口被切回大的——链首永远
+        # 收不到按自己窗口压缩的投影，每 15 分钟冷却一到期就白撞一次。先在这里切回（钩子
+        # 同步窗口 + adopt/recalc），messages_for_llm 再按新窗口装配（内部等待重定型完成）。
+        try:
+            _rst = getattr(self.llm, "maybe_reset_to_head", None)
+            if _rst:
+                _rst()
+        except Exception as _e:
+            _LOG.warning("投影装配前 reset 切回失败（忽略，按原模型装配）：%s", _e)
         msgs = list(self.session.messages_for_llm())
         notes = self._hook_notes
         self._hook_notes = []

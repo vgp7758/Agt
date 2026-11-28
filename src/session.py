@@ -2607,6 +2607,12 @@ class Session:
         if policy == "recalc":
             _LOG.info("tier_policy=recalc（%s）→ 每次全量重算定型", name)
             return None
+        # 上次在该 provider 报过超窗拒收（LLMClient._window_exceeded）→ 建档视为失真，
+        # 不信任任何估算/锚点，强制重算（2026-11-29 20048 basalt 实锤）。
+        _wx = getattr(self.llm, "_window_exceeded", None)
+        if _wx and name in _wx:
+            _LOG.info("档位建档作废（%s 上次报超窗拒收）→ 重算定型", name)
+            return None
         shape = self._read_tier_shape(name)
         if not shape:
             _LOG.info("档位建档未命中（%s 首次接手或建档已丢失）→ 重算定型", name)

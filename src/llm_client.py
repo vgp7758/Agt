@@ -255,6 +255,27 @@ COOLDOWN_WAIT_MAX = 20.0   # 全链冷却时的最大睡等秒数（2026-09-16 �
 COOLDOWN_BASE_SECS = 30.0
 COOLDOWN_MAX_SECS = 900.0
 
+# 超窗拒收文案特征（_is_window_exceeded）：llama.cpp 网关 502 包 backend 400、openai 官方
+# 400 context_length_exceeded、各家中文化报错——按文本特征识别，宁滥勿缺（误记的代价只是
+# 下次切入多一次重算定型）。
+_WINDOW_EXCEEDED_RE = re.compile(
+    r"exceeds?\s+the\s+context\s+(?:window|length)"
+    r"|context[_\s-]?length[_\s-]?exceeded"
+    r"|prompt\s*\(\s*\d+\s*tokens?\s*\)[^\"']{0,80}context"
+    r"|too\s+many\s+tokens|maximum\s+context\s+length"
+    r"|input\s+length\s+exceeds|reduce\s+the\s+length\s+of\s+the\s+(?:prompt|messages)"
+    r"|超过.{0,12}(?:上下文|窗口)|(?:上下文|窗口).{0,12}超[出过]|上下文过长",
+    re.I)
+
+
+def _is_window_exceeded(e) -> bool:
+    """识别「prompt 超过模型 context window」类拒收。命中 → LLMClient._window_exceeded
+    记名（该 provider 档位建档作废，下次切入强制重算——Session._decide_switch_shape 消费）。"""
+    try:
+        return bool(_WINDOW_EXCEEDED_RE.search(str(e)))
+    except Exception:
+        return False
+
 
 def _classify_err(e) -> str:
     """失败归类（充值提示用）：quota=配额/余额不足（一键充值有意义）；
@@ -479,6 +500,10 @@ class LLMClient:
         # 原全局单值被回退链上任意 provider 的成功清零：reset 策略每轮「主模型失败→备用成功」
         # 就把主模型退避进度抹掉，永远停在 30s。现改为每个 key 自己失败才 +1、自己成功才清零。
         self._fail_streak_by_key: dict[str, int] = {}
+        # 超窗拒收标记（2026-11-29 20048 basalt 实锤）：provider 报「prompt 超过 context window」时记名——
+        # 不是 provider 故障，是投影没按它的窗口压缩。该 provider 的档位建档视为失真，
+        # Session._decide_switch_shape 查此集合强制重算；该 provider 成功一次即移除。
+        self._window_exceeded: set = set()
         # 跨调用失败历史（doctor 2026-11-12 诊断建议）：last_failures 每次调用入口清零，冷却窗内
         # 的后续调用只剩 cooldown 记录、真实首败原因丢失——raise 时无从带回诊断线索。这里滚动
         # 保留最近 50 条真实失败（不含冷却跳过），供"回退链不可用"错误消息/doctor 派单引用。
@@ -816,15 +841,40 @@ class LLMClient:
         _LOG.error("[网络] 等待 %.0fs 仍未恢复，交回回退链", time.time() - t0)
         return time.time() - t0
 
-    def _maybe_reset_to_head(self):
-        """reset 策略：每次调用前若已偏离用户选的模型（_user_model），先切回去。
+    def _head_cooldown_remain(self, model: str) -> float:
+        """链首 model 的冷却剩余秒数（<=0 即可用）。键与回退循环 _ck() 同构（model:token签名，
+        取该卡片首个 token）——_maybe_reset_to_head 据此决定本次是否切回：切进一个仍在冷却的
+        链首只会被循环立刻跳过，白白触发两趟切换钩子（投影形态来回翻、链首的异步重定型被
+        当场打断留下半截建档——20048 basalt 实锤）。"""
+        try:
+            _prof = config.get_profile(model) or {}
+        except Exception:
+            _prof = {}
+        _tok = str(_prof.get("api_key") or "")
+        if not _tok:
+            _toks = _prof.get("api_tokens")
+            if isinstance(_toks, (list, tuple)) and _toks:
+                _tok = str(_toks[0])
+        import hashlib as _hl
+        _sig = _hl.md5(_tok.encode()).hexdigest()[:8] if _tok else "0"
+        return self._cooldown_remain(f"{model}:{_sig}")
+
+    def maybe_reset_to_head(self):
+        """reset 策略：每次调用前若已偏离用户选的模型（_user_model），先切回去（公开入口——
+        Agent._chat_msgs 在【投影装配之前】调，见那里的注释）。
         限流常是临时波动，首选模型可能已恢复，故下一轮重新从用户选的模型尝试。
         sticky 策略时不动作（回退后保持在回退到的模型，不自动切回）。
+        链首仍在冷却 → 本次不切回（见 _head_cooldown_remain）。
         （2026-10-09 实锤修复：本方法此前只有 docstring 没有实现体——reset 从未生效，
         回退后永远停在后备模型，表现为"选了 reset 却一直不重置回来"。）"""
         if self.fallback_policy != "reset":
             return
         if self.model_name == self._user_model:
+            return
+        _remain = self._head_cooldown_remain(self._user_model)
+        if _remain > 0:
+            _LOG.info("[reset] 链首 %s 冷却中（剩余%.0fs）→ 本次保持 %s，不切回",
+                      self._user_model, _remain, self.model_name)
             return
         _LOG.info("[reset] 回退策略 reset 生效：%s → 切回用户首选 %s（若临时故障已过即恢复）",
                   self.model_name, self._user_model)
@@ -832,6 +882,8 @@ class LLMClient:
             self.switch_model(self._user_model, _user_initiated=False)
         except Exception as e:
             _LOG.warning("[reset] 切回 %s 失败（保持 %s）：%s", self._user_model, self.model_name, e)
+
+    _maybe_reset_to_head = maybe_reset_to_head   # 旧名兼容（chat 循环内两处调用）
 
     # ========== Provider 参数硬约束规则表（用户提案 2026-09-01：base_url+model 预检查） ==========
     # 已知各家 API 的硬性参数差异——请求前自动修正（用户无感知；profile 的 param_lock 是显式定制层，
@@ -1177,6 +1229,7 @@ class LLMClient:
                 self._provider_cooldown.pop(ck, None)
                 self._cooldown_sec_by_key.pop(ck, None)
                 self._fail_streak_by_key.pop(ck, None)
+                self._window_exceeded.discard(self.model_name)   # 成功即解除超窗标记（投影已适配）
                 if len(self.api_tokens) > 1 and self.token_rotate:
                     self._rotate_token()
                 if (self.reasoning_completer and (resp.reasoning or "").strip()
@@ -1217,6 +1270,15 @@ class LLMClient:
                     if _n:
                         _LOG.warning("坏图自愈：剔除 %d 个 image_url 部件，同模型重试（%s）", _n, str(e)[:110])
                         continue
+
+                # ★ 超窗拒收识别（2026-11-29 20048 basalt 实锤）：错误文本是「prompt 超过 context
+                # window」——不是 provider 故障，是投影没按该模型窗口压缩（reset 切回发生在投影
+                # 装配之后 / 建档锚点失真）。记名 → 该 provider 档位建档作废，下次切入强制重算
+                # （Session._decide_switch_shape 查 _window_exceeded）。冷却照记（防止每步白撞）。
+                if _is_window_exceeded(e):
+                    self._window_exceeded.add(self.model_name)
+                    _LOG.warning("⚠️ %s 报超窗拒收（投影未按其窗口压缩）——其档位建档作废，下次切入强制重算：%s",
+                                 self.model_name, str(e)[:160])
 
                 # 其它失败 → 记录冷却（model+token 签名）
                 # 401/403/404（鉴权/配额/模型不存在）也走回退（2026-09-08 用户调试 flatkey 余额 403 直接炸轮的根因）：

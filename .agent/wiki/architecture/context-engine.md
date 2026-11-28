@@ -720,6 +720,45 @@ win 未配置（分档禁用）→ 0，保命阀不参与（与旧行为一致�
 
 **验证**：三层链单测 5 项全过（默认×2 / 卡片显式 / settings 最高 / win 未配=0 / 非法回落默认）+ 解析层 6 探针全对。改的是引擎层，`/restart` 生效；commit `56ce04f` 已推送。配置键登记见 [配置体系 · panic_context_window](../guides/config-and-models.md)。
 
+### reset 切回前移到投影装配之前 + 超窗拒收强制重算（2026-11-29，20048 basalt 实锤）
+
+**症状**：20048 切到 basalt（窗口 200k / panic 235k）时每 15 分钟撞一次 502：
+`request exceeds the context window: prompt (424702 tokens) … context (262144)`（网关包 502）→
+进 900s 斐波那契冷却 → 回退 proxy（400k 窗口，照常吃下 ~390k token 投影）——**永远不会按
+basalt 的窗口自动压缩**，panic 阀也永远不触发（它依赖真实 usage，basalt 从未成功过）。
+
+**根因（一条时序错位 + 一个放大器）**：
+1. **时序**：reset 策略的「切回链首」发生在 `llm.chat()` 内部（`_maybe_reset_to_head`）——
+   那时 `Agent._chat_msgs` 已经按上一个 provider（proxy, 400k）的窗口装配完投影。切回钩子
+   `_on_model_switch` 虽然同步窗口 + 触发重定型，但只对**下一步**生效；而下一步开始前又会
+   回退、窗口被切回大的——链首永远收不到按自己窗口压缩的投影。铁证：01:59:58 发给
+   basalt 的请求 msgs_chars=400,089，与 13 秒后发给 proxy 的逐字节同量（同一次装配）。
+2. **放大器**：`_maybe_reset_to_head` 不查冷却——链首冷却期间每次调用仍切过去再被循环
+   「冷却跳过」切回来，每步两趟切换钩子：投影形态来回翻 + 链首的异步重定型被当场打断，
+   flush 出半截建档（tier_basalt.json：est_tokens=0、边界 [1137]×4——锚点丢失的垃圾形态）。
+
+**修复（三个文件）**：
+| ① 切回前移 | `Agent._chat_msgs` 在 `messages_for_llm()` 之前调 `llm.maybe_reset_to_head()`——
+钩子先同步窗口 + adopt/recalc，装配再按新窗口进行（messages_for_llm 内部等待重定型完成）。
+换小窗口模型由此真正触发压缩（fold_target ≈ win×ratio，basalt ≈100k）。 |
+| ② 冷却门控 | `maybe_reset_to_head` 先算链首冷却剩余（`_head_cooldown_remain`，键与循环
+`_ck()` 同构）：仍冷却 → 本次不切回，消灭两趟无谓切换。 |
+| ③ 超窗记名 | `_is_window_exceeded(e)` 按错误文案识别超窗拒收（llama.cpp 网关 502 包 400 /
+openai context_length_exceeded / 中文文案）→ `llm._window_exceeded` 记名 →
+`Session._decide_switch_shape` 对该 provider **建档作废强制重算**（不信任任何估算/锚点）；
+该 provider 成功一次即解除。冷却照记（防每步白撞）。 |
+
+**L2 隔离实测**（`_regr_ws` + 假 basalt stub9699：45k 窗口、超阈值按真实 llama.cpp 文案 400）：
+proxy 时代投影涨到 **104,855 chars**（3 个 30k 工具结果）→ 冷却到期后下一步：
+`[reset] proxy → 切回用户首选 stub-small`（装配前）→ 按 45k 窗口重定型 → **投影 17,929 chars**
+→ 发给 stub-small 成功（in=5,976 tok）。未修复时的同路径 = 104k chars 原样发出 → 400 超窗。
+单测 `test/test_window_exceeded_reset.py` 23 项全过（文案识别 / 回退循环记名 / 冷却门控 /
+decide 强制重算 / _chat_msgs 顺序）。
+
+**运维注意**：20048 存档里的 `tier_basalt.json`（est=0 半截建档）**不用手修**——新逻辑下
+切入 basalt 时 est 超窗必重算，自愈。生效需实例 `/restart`（改动在 agent/session/llm_client
+三个每轮路径模块）。
+
 ## 分组衰减（轮内，2026-08 新）
 
 老方案按步距衰减（distance×15 字符）——每走一步前面所有步 limit 全变，**轮内缓存每步全 miss**。

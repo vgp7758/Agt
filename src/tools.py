@@ -176,6 +176,10 @@ class Toolbox:
         tool = self._tools.get(name)
         if tool is None:
             return f"[未知工具] 模型想调用 '{name}'，但工具箱里没有"
+        # 最后一道防线：arguments 非 mapping（provider 回 null / 上游漏兜底）→ 空 dict，
+        # 绝不把 **None 抛成 TypeError 炸掉整轮（违反本类「出错不抛异常」契约）。
+        if not isinstance(arguments, dict):
+            arguments = {}
         return tool.run(**arguments)
 
     def __iter__(self):  # 方便遍历：for t in toolbox

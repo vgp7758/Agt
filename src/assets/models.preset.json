@@ -150,6 +150,12 @@
           "thinking": false,
           "desc": "Claude Haiku 4.5 快速"
         },
+        "orca-gpt-6.2-sol": {
+          "model": "openai/gpt-6.2-sol",
+          "thinking": false,
+          "vision": true,
+          "desc": "GPT-6.2 Sol（高性价比推理，1.05M 上下文，$2/$10 每 1M token）"
+        },
         "orca-gpt-5.5": {
           "model": "openai/gpt-5.5",
           "thinking": false,
@@ -160,10 +166,29 @@
           "thinking": false,
           "desc": "GPT-5.4 Mini 轻量"
         },
+        "orca-gemini-4-argon": {
+          "model": "google/gemini-4-argon",
+          "thinking": false,
+          "vision": true,
+          "desc": "Gemini 4 Argon（旗舰推理，1M 上下文，$4/$20 每 1M token）"
+        },
+        "orca-gemini-4-carbon": {
+          "model": "google/gemini-4-carbon",
+          "thinking": false,
+          "vision": true,
+          "desc": "Gemini 4 Carbon（多模态，1M 上下文，$4/$20 每 1M token）"
+        },
         "orca-gemini-2.5-flash": {
           "model": "google/gemini-2.5-flash",
           "thinking": false,
           "desc": "Gemini 2.5 Flash（长上下文+便宜）"
+        },
+        "orca-deepseek-v4.1-free": {
+          "model": "deepseek/deepseek-v4.1-flash-free",
+          "thinking": false,
+          "vision": true,
+          "starred": true,
+          "desc": "DeepSeek V4.1 Flash 免费（1M 上下文，多模态，免绑卡限免）"
         },
         "orca-deepseek-free": {
           "model": "deepseek/deepseek-v4-flash-free",
@@ -266,6 +291,30 @@
           "model": "openai/gpt-5.4-mini",
           "thinking": false,
           "desc": "GPT-5.4 Mini 轻量"
+        },
+        "or-gemini-4-carbon": {
+          "model": "google/gemini-4-carbon",
+          "thinking": false,
+          "vision": true,
+          "desc": "Gemini 4 Carbon（旗舰，LMArena 文本榜第一，1M 上下文，$4/$20 每 1M token）"
+        },
+        "or-gemini-4-neon": {
+          "model": "google/gemini-4-neon",
+          "thinking": false,
+          "vision": true,
+          "desc": "Gemini 4 Neon（最新旗舰，1M 上下文，$3/$15 每 1M token）"
+        },
+        "or-gemini-4-hydrogen": {
+          "model": "google/gemini-4-hydrogen",
+          "thinking": false,
+          "vision": true,
+          "desc": "Gemini 4 Hydrogen（高性价比主力，1M 上下文，$1.5/$7.5 每 1M token）"
+        },
+        "or-gemini-4-argon": {
+          "model": "google/gemini-4-argon",
+          "thinking": false,
+          "vision": true,
+          "desc": "Gemini 4 Argon（旗舰，1M 上下文，$4/$20 每 1M token）"
         },
         "or-gemini-3.1-pro": {
           "model": "google/gemini-3.1-pro-preview",

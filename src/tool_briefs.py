@@ -25,7 +25,7 @@ TOOL_BRIEFS = {
     "replace_lines": "按行号整段替换，重写整个函数/大段代码比 edit 省 token；目标区间必须本轮 read_file/find_function/grep 带行号看过（recent_file 的 outline 不算），expect_head 锚点可选（区间首行现有原文）",
     "diff_files": "两个文件逐行对比出差异，审计改动/版本对比用",
     "diff_paths": "对比两个目录/路径，列出哪边多了/少了/改了哪些文件（不进内容）",
-    "git_commit": "一键 add+commit+push，标准提交通道",
+    "git_commit": "一键 add+commit+push，标准提交通道（仓库目录经 .agent/git.json 的 repo_dir 指定；无配置时自动探测 cwd 及一级子目录的 .git 并写入）",
     "list_dir": "看目录下有哪些文件和子目录",
     "glob_files": "按通配符（** 递归）找文件名，找文件不搜内容",
     "grep": "全库搜内容返回带行号匹配，定位代码在哪最快",

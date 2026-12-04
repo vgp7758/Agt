@@ -203,10 +203,13 @@ def _postprocess_response(resp: "LLMResponse") -> "LLMResponse":
         elif _DSML_LOOSE_RE.search(resp.reasoning or ""):
             # 个别 provider 把工具调用标记写进 reasoning_content：也算泄漏，原文带给上层修正
             resp.dsml_raw = resp.reasoning or ""
-    if resp.tool_calls and (resp.content or "").strip() and not (resp.reasoning or "").strip():
-        _LOG.info("tool_calls 与 content 同现且 reasoning 为空：content 疑似思考文本，转移至 reasoning（%d 字）",
-                  len(resp.content))
-        resp.reasoning = resp.content
+    if resp.tool_calls and (resp.content or "").strip():
+        # 工具调用步只存 Step(reasoning)（agent.py:3528），content 无处安放——无论 reasoning
+        # 是否已存在（如 Gemini 开了 include_thoughts 双返回），都把 content 归并进 reasoning，
+        # 避免这段文本被无声丢弃。reasoning 空时行为与原「转移」逻辑完全一致（不 strip 原文）。
+        _reasoning = (resp.reasoning or "").strip()
+        _LOG.info("tool_calls 与 content 同现：content 归并至 reasoning（%d 字）", len(resp.content))
+        resp.reasoning = (_reasoning + "\n" + resp.content).strip() if _reasoning else resp.content
         resp.content = ""
     return resp
 
@@ -233,11 +236,16 @@ def _parse_tool_calls(msg: dict) -> list[dict]:
     out = []
     for tc in (msg.get("tool_calls") or []):
         fn = tc.get("function", {})
-        args_raw = fn.get("arguments", "{}")
+        # provider 可能显式回 "arguments": null（key 存在值为空）——dict.get 默认值不生效，
+        # 必须 or "{}" 兜底；否则 None 一路传到 tool.run(**None) 炸整轮（2026-12-03 实测）。
+        args_raw = fn.get("arguments") or "{}"
         try:
             args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             args = {"_raw_arguments": args_raw}  # 模型偶尔输出非法 JSON，兜底
+        # json.loads("null") → None / provider 回数组或标量：统一空 dict，杜绝非 mapping 进 **
+        if not isinstance(args, dict):
+            args = {}
         out.append({"id": tc.get("id"), "name": fn.get("name"), "arguments": args})
     return out
 
@@ -1241,7 +1249,11 @@ class LLMClient:
                 return resp
             except (RuntimeError, RateLimitError, APITimeoutError, APIConnectionError,
                     BadRequestError, InternalServerError,
-                    PermissionDeniedError, AuthenticationError, NotFoundError) as e:
+                    PermissionDeniedError, AuthenticationError, NotFoundError,
+                    UnicodeDecodeError) as e:
+                # UnicodeDecodeError（2026-12-03 实锤）：provider 回包体含非法 UTF-8
+                # （SDK 解响应体时炸，byte 0xb5 at pos 1）——属 provider 侧故障，
+                # 必须走下面的冷却+回退链，否则穿透整条链炸掉整轮（此前漏捕获）。
                 # 限流 → token 轮换（同 model 内部，不进冷却——只是配额问题）
                 if isinstance(e, RateLimitError) and tried_tokens[0] < len(self.api_tokens) - 1:
                     tried_tokens[0] += 1

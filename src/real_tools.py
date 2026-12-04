@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import codecs
 import hashlib
+import json
 import mimetypes
 import os
 import queue
@@ -2174,19 +2175,86 @@ LLM_CALL_OUTPUTS = [
 
 
 
+def _git_repo_dir() -> tuple:
+    """解析 git_commit 的仓库根目录（2026-12-01 用户提案）。
+
+    返回 (repo_dir: Path, error: str, auto_created: bool)——error 非空须直接回传用户；
+    auto_created 用于告知本次是否自动探测并写入了配置。
+
+    仓库根目录默认 = WORKSPACE；可由 <workspace>/.agent/git.json 的 repo_dir 覆写：
+      {"repo_dir": "sub/repo"}   # 相对 cwd（绝对路径亦可）
+    用途：把 git 仓库放在 cwd 的子目录，临时脚本/测试日志等无需版本维护的杂物
+    留在仓库目录之外（cwd 下、仓库外），使 agent 只维护仓库内该纳入版本的东西。
+
+    配置不存在时自动探测（仅在 git_commit 调用链上发生，不在工具加载/只读操作时写盘）：
+      1) cwd 本身有 .git → 写 {"repo_dir": "."}
+      2) 否则扫一级子目录，恰有一个含 .git → 写指向它的配置
+      3) 多个含 .git → 不猜，返回歧义提示让用户明确指定
+      4) 都没有 → 回退 WORKSPACE（由 git_commit 报「非 git 仓库」）
+    配置存在但损坏/字段空 → 回退 WORKSPACE（不覆盖用户已有配置）。"""
+    cfg = WORKSPACE / ".agent" / "git.json"
+    if cfg.exists():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            rel = str(data.get("repo_dir") or "").strip()
+            if rel:
+                p = Path(rel).expanduser()
+                return ((p if p.is_absolute() else WORKSPACE / p).resolve(), "", False)
+        except Exception:
+            pass
+        return (WORKSPACE, "", False)
+
+    def _write(rel: str) -> bool:
+        try:
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(json.dumps({"repo_dir": rel}, ensure_ascii=False, indent=2) + "\n",
+                           encoding="utf-8")
+            return True
+        except Exception:
+            return False   # 写盘失败不阻断提交，仍按探测结果继续
+
+    if (WORKSPACE / ".git").exists():
+        return (WORKSPACE, "", _write("."))
+
+    candidates = []
+    try:
+        candidates = sorted(c for c in WORKSPACE.iterdir()
+                            if c.is_dir() and (c / ".git").exists())
+    except Exception:
+        pass
+
+    if len(candidates) == 1:
+        return (candidates[0], "", _write(candidates[0].name))
+    if len(candidates) > 1:
+        names = "、".join(c.name for c in candidates)
+        return (WORKSPACE,
+                f"[仓库目录有歧义] cwd 下多个子目录含 .git：{names}；"
+                f"请在 .agent/git.json 写 {{\"repo_dir\": \"其中某个子目录\"}} 明确指定",
+                False)
+    return (WORKSPACE, "", False)
+
+
 def git_commit(message: str, files: str = "") -> str:
     """git add + commit + push 一体（Agent 的标准提交通道）。
     自动在 commit message 末尾附加 trailer：Co-authored-by: Agt <vgp123@foxmail.com>
     （GitHub 识别为共同作者并在提交页展示——标记 AI 参与开发）。
-    message: 提交信息（首行摘要 + 可选正文）；files: 要 add 的文件（逗号分隔，留空=git add -A 全部变更）。
+    message: 提交信息（首行摘要 + 可选正文）；files: 要 add 的文件（逗号分隔，留空=git add -A 全部变更；
+    相对仓库根目录）。仓库根目录默认 cwd，可用 .agent/git.json 的 repo_dir（相对 cwd）覆写；
+    无配置时自动探测：cwd 有 .git 或恰有一个一级子目录含 .git → 自动写入配置并采用，
+    多个子目录含 .git → 返回提示要求明确指定。
     工作区无变更时跳过 commit/push 并提示；push 为联网操作，调用即视为本次授权。"""
     import subprocess
-    if not (WORKSPACE / ".git").exists():
-        return "[非 git 仓库] 当前 workspace 没有 .git"
+    repo, err, auto_created = _git_repo_dir()
+    if err:
+        return err
+    _auto_note = "\n（已自动探测仓库目录并写入 .agent/git.json）" if auto_created else ""
+    if not (repo / ".git").exists():
+        return (f"[非 git 仓库] {repo} 没有 .git"
+                f"（若仓库在子目录，请检查 .agent/git.json 的 repo_dir 配置）")
     msg = ((message or "").strip() or "update") + "\n\nCo-authored-by: Agt <vgp123@foxmail.com>"
 
     def _git(*args, timeout=180):
-        return subprocess.run(["git", *args], cwd=str(WORKSPACE), capture_output=True,
+        return subprocess.run(["git", *args], cwd=str(repo), capture_output=True,
                               timeout=timeout,
                               creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
 
@@ -2196,19 +2264,19 @@ def git_commit(message: str, files: str = "") -> str:
     targets = [f.strip() for f in (files or "").split(",") if f.strip()]
     r_add = _git("add", *(targets if targets else ["-A"]))
     if r_add.returncode != 0:
-        return f"[git add 失败] {_gs(r_add.stderr).strip()[:300]}"
+        return f"[git add 失败] {_gs(r_add.stderr).strip()[:300]}{_auto_note}"
     r_ci = _git("commit", "-m", msg)
     out = _gs(r_ci.stdout) + _gs(r_ci.stderr)
     if r_ci.returncode != 0:
         if "nothing to commit" in out or "no changes added" in out:
-            return "（无变更可提交——工作区干净，已跳过 commit/push）"
-        return f"[git commit 失败] {out.strip()[:300]}"
+            return f"（无变更可提交——工作区干净，已跳过 commit/push）{_auto_note}"
+        return f"[git commit 失败] {out.strip()[:300]}{_auto_note}"
     r_push = _git("push")
     if r_push.returncode != 0:
         return (f"✅ commit 成功但 push 失败：{_gs(r_push.stderr or r_push.stdout).strip()[:300]}\n"
-                f"（网络/权限问题可稍后手动 git push；commit 已在本地）")
+                f"（网络/权限问题可稍后手动 git push；commit 已在本地）{_auto_note}")
     r_log = _git("log", "-1", "--oneline")
-    return f"✅ 已提交并推送\n{_gs(r_log.stdout).strip()}\n（trailer: Co-authored-by: Agt）"
+    return f"✅ 已提交并推送\n{_gs(r_log.stdout).strip()}\n（trailer: Co-authored-by: Agt）{_auto_note}"
 
 
 def _myers_diff(a_lines, b_lines):

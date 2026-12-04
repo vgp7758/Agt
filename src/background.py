@@ -768,7 +768,9 @@ class Scheduler:
 
     def snapshot(self) -> list:
         """结构化快照（WebUI 后台服务看板·定时任务分组用）：每任务 {id, name, kind,
-        interval_secs, fire_at, next_fire_in, repeat, message, tool, tool_args}。
+        interval_secs, fire_at, next_fire_in, repeat, message, code, tool, tool_args}。
+        code=原始触发代码、tool/tool_args=到点执行的工具与参数——供看板 hover tooltip
+        展示（2026-12-04 用户提案：schedule 也要像后台任务那样能看到代码/工具/参数）。
         schedule 与 service 是两个独立管理器（都是 Agent 后台 producer：
         service=长进程有日志可展开；schedule=定时器无日志只有触发时间线）。"""
         with self._lock:
@@ -783,6 +785,7 @@ class Scheduler:
                 "repeat": bool(s.repeat),
                 "next_fire_in": max(0, int(s.next_fire - now)) if s.next_fire else None,
                 "message": s.message or "",
+                "code": s.code or "",     # 原始 Python 代码（hover tooltip 用，2026-12-04 用户提案）
             }
             if s.action:
                 item["tool"] = str(s.action.get("tool") or "")

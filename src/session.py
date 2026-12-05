@@ -1242,6 +1242,156 @@ class Session:
             except Exception:
                 pass
 
+    # ========== reasoning 入表（用户裁定 2026-12-06）==========
+    # events.jsonl 的 step/turn_end 不再内联 reasoning（aa 实测占 75% 体积、冷读 12s+）：
+    # 全文写 repo 共享 render_chars.db 的 step_rsn/turn_rsn，读档回放后批量回填。
+    # 双轨兼容：旧档（无 rsn/arsn 标记）照常从事件读原文；写表失败降级为事件内联原文。
+    # 缓冲期（_event_path=None，name 未就绪）不剥离——此时 session_dir/前缀可能尚未定。
+
+    def _rsn_db(self, root=None, create: bool = True):
+        """SQLite 连接（与 render_chars 同库：sessions 根/render_chars.db，WAL）。
+        建库失败 → None；调用方据此降级（reasoning 留在事件里）。
+        root 省略=本 session 的 sessions 根；回填分支基底时可传其它根（跨 root 语义化分支）。"""
+        import sqlite3
+        if root is None:
+            if self.session_dir is None:
+                return None
+            root = _sessions_root_of(self.session_dir)
+        root = Path(root)
+        cache = getattr(self, "_rsn_conns", None)
+        if cache is None:
+            cache = self._rsn_conns = {}
+        key = str(root)
+        if key not in cache:
+            try:
+                conn = sqlite3.connect(str(root / "render_chars.db"), check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")   # WAL+NORMAL：进程崩溃安全，避免每步 fsync
+                if create:
+                    conn.execute("CREATE TABLE IF NOT EXISTS step_rsn"
+                                 "(k TEXT PRIMARY KEY, reasoning TEXT, tail TEXT)")
+                    conn.execute("CREATE TABLE IF NOT EXISTS turn_rsn"
+                                 "(k TEXT PRIMARY KEY, reasoning TEXT, tail TEXT)")
+                cache[key] = conn
+            except Exception:
+                cache[key] = False
+        return cache[key] or None
+
+    def _rsn_prefix(self) -> str:
+        """reasoning 表键前缀（= call_id 前缀；name 未就绪时可能为空）。"""
+        try:
+            p = str(getattr(self.toollog, "_prefix", "") or "")
+        except Exception:
+            p = ""
+        if not p and self.session_dir is not None:
+            try:
+                p = _call_prefix_of(self.session_dir)
+            except Exception:
+                p = ""
+        return p
+
+    @staticmethod
+    def _rsn_put(conn, table: str, k: str, reasoning: str) -> bool:
+        """写一条 reasoning（tail 预计算）；失败 False（调用方保留事件原文）。"""
+        if not k or not reasoning or conn is None:
+            return False
+        try:
+            conn.execute(f"INSERT OR REPLACE INTO {table}(k, reasoning, tail) VALUES (?,?,?)",
+                         (k, reasoning, condense_to_last_sentence(reasoning)))
+            conn.commit()
+            return True
+        except Exception as e:
+            _LOG.warning("reasoning 入表失败（%s/%s）：%s", table, k, e)
+            return False
+
+    def _rsn_step_key(self, step_idx: int, call_ids: list) -> str:
+        """step 键：首 call_id（全局唯一，分支继承跨目录可查）；无 call 步用合成键。"""
+        if call_ids:
+            return str(call_ids[0])
+        pfx = self._rsn_prefix()
+        return f"{pfx}-t{len(self.turns)}-s{step_idx}" if pfx else ""
+
+    def _rsn_turn_key(self, turn_idx: int) -> str:
+        """turn 键：<prefix>-t<turn_idx>；键随事件落盘（arsn_k），分支基底沿用原前缀。"""
+        pfx = self._rsn_prefix()
+        return f"{pfx}-t{turn_idx}" if pfx else ""
+
+    def _turn_end_event(self, turn: "Turn", **extra) -> dict:
+        """构造 turn_end 事件：answer_reasoning 入表成功则剥离 + arsn 标记，失败保留原文。
+        调用方需先把 turn append 进 self.turns（键里的 turn_idx 取自 len(turns)-1）。"""
+        ev = {"event": "turn_end", "answer": turn.answer or "",
+              "summary": turn.summary or "", **extra}
+        ar = turn.answer_reasoning or ""
+        k = self._rsn_turn_key(len(self.turns) - 1)
+        if self._event_path is not None and ar and self._rsn_put(
+                self._rsn_db(), "turn_rsn", k, ar):
+            ev["arsn"] = 1
+            ev["arsn_k"] = k
+        else:
+            ev["answer_reasoning"] = ar
+        return ev
+
+    def _fill_reasoning_from_db(self):
+        """load 回放后回填：事件里被剥离的 reasoning 从共享表批量查回。
+        miss/查表失败 → warning + 留空（与存档坏行跳过同级容忍，不阻塞 load）。"""
+        pending_s: list = []   # [(key, Step)]
+        pending_t: list = []   # [(key, Turn)]
+        for t in self.turns:
+            ak = getattr(t, "_arsn_k", "")
+            if ak and not t.answer_reasoning:
+                pending_t.append((ak, t))
+            for st in (t.steps or []):
+                sk = getattr(st, "_rsn_k", "")
+                if sk and not st.reasoning:
+                    pending_s.append((sk, st))
+        if not pending_s and not pending_t:
+            return
+        # 跨 root 语义化分支：基底层的 reasoning 写在其自身 sessions 根的库里，需连带着查。
+        roots = [None] + list(getattr(self, "_rsn_extra_roots", ()) or ())
+        conns = [c for c in (self._rsn_db(r, create=False) for r in roots) if c is not None]
+        if not conns:
+            _LOG.warning("reasoning 表不可用：%d step / %d turn 的 reasoning 留空"
+                         "（可跑 tools/backfill_reasoning_db.py 补录）",
+                         len(pending_s), len(pending_t))
+            return
+
+        def _batch(table: str, pending: list, attr: str):
+            got: dict = {}
+            for i in range(0, len(pending), 500):
+                chunk = pending[i:i + 500]
+                need = [x[0] for x in chunk]
+                ph = ",".join("?" for _ in need)
+                for conn in conns:
+                    if not need:
+                        break
+                    try:
+                        for k, r in conn.execute(
+                                f"SELECT k, reasoning FROM {table} WHERE k IN ({ph})", need):
+                            got[k] = r or ""
+                    except Exception as e:
+                        # 跨 root 分支的基底库可能没建过表（create=False）——静默跳过，非故障
+                        if "no such table" not in str(e).lower():
+                            _LOG.warning("reasoning 回填查询失败（%s）：%s", table, e)
+                    need = [k for k in need if k not in got]   # 本库命中即不再查后续库
+            miss = 0
+            for k, obj in pending:
+                v = got.get(k)
+                if v:
+                    setattr(obj, attr, v)
+                else:
+                    miss += 1
+            if miss:
+                _LOG.warning("reasoning 回填 miss：%s %d/%d 条（表内无此键）",
+                             table, miss, len(pending))
+
+        _batch("step_rsn", pending_s, "reasoning")
+        _batch("turn_rsn", pending_t, "answer_reasoning")
+        # 瞬时键不滞留（避免随 Turn 被外部序列化时带出内部字段）
+        for _, obj in pending_s:
+            obj.__dict__.pop("_rsn_k", None)
+        for _, obj in pending_t:
+            obj.__dict__.pop("_arsn_k", None)
+
     def record_snapshot(self, sha: str, git_head: str = ""):
         """记录工作区快照 sha（+ 用户真仓库 HEAD，rewind 撞车检测用）到当前 turn。agent 打快照后调用。"""
         if self._current is not None:
@@ -1275,10 +1425,7 @@ class Session:
             _lg.getLogger("agt.session").warning(
                 "归档异常中断轮（user=%r…，%d 步）原因：%s",
                 (prev.user_message or "")[:40], len(prev.steps), _reason or "未知（无 _interrupt_reason）")
-            self._emit_event({"event": "turn_end", "answer": prev.answer,
-                              "answer_reasoning": prev.answer_reasoning or "",
-                              "summary": prev.summary or "",
-                              "interrupt_reason": _reason})
+            self._emit_event(self._turn_end_event(prev, interrupt_reason=_reason))
             self._refresh_summary_cache()
             self._autosave()
         self._current = Turn(user_message=user_message, images=images or [])
@@ -1294,9 +1441,18 @@ class Session:
         if self._current is None:
             raise RuntimeError("没有进行中的 Turn，请先 start_turn()")
         self._current.steps.append(step)
-        self._emit_event({"event": "step", "reasoning": step.reasoning or "",
-                          "call_ids": [tc.call_id for tc in step.tool_calls],
-                           "changes": [[tc.call_id, tc.changed] for tc in step.tool_calls if tc.changed]})
+        call_ids = [tc.call_id for tc in step.tool_calls]
+        ev = {"event": "step",
+              "call_ids": call_ids,
+              "changes": [[tc.call_id, tc.changed] for tc in step.tool_calls if tc.changed]}
+        r = step.reasoning or ""
+        k = self._rsn_step_key(len(self._current.steps) - 1, call_ids)
+        if self._event_path is not None and r and self._rsn_put(self._rsn_db(), "step_rsn", k, r):
+            ev["rsn"] = 1
+            ev["rsn_k"] = k       # 键随事件落盘：分支继承/跨目录查表无需重算前缀
+        else:
+            ev["reasoning"] = r   # 缓冲期 / 无键 / 写表失败 → 降级保留原文
+        self._emit_event(ev)
 
     def finish_turn(self, answer: str, answer_reasoning: str = ""):
         if self._current is None:
@@ -1331,10 +1487,7 @@ class Session:
         self._current = None
         self._constr_buf = []   # 施工投影缓冲：归档即弃（运行时内存，不滞留）
         self._ensure_name()            # name 就绪 → 绑定 events/toollog 路径并 flush 缓冲
-        self._emit_event({"event": "turn_end", "answer": finished.answer,
-                          "answer_reasoning": finished.answer_reasoning,
-                          "summary": finished.summary,
-                          "changed": finished.changed})
+        self._emit_event(self._turn_end_event(finished, changed=finished.changed))
         self._refresh_summary_cache()  # 维护窗口外 summary 拼接（不截断 turns）
         self._autosave()               # 异步落盘
         self._index_turn(finished)     # 向量库增量索引（vec_store 为 None 时 no-op）
@@ -1373,9 +1526,7 @@ class Session:
         self._current = None
         self._constr_buf = []   # 施工投影缓冲：中断归档同样清（与 finish_turn 同口径）
         self._ensure_name()            # name 就绪 → 绑定 events/toollog 路径并 flush 缓冲
-        self._emit_event({"event": "turn_end", "answer": finished.answer,
-                          "answer_reasoning": finished.answer_reasoning,
-                          "summary": finished.summary})
+        self._emit_event(self._turn_end_event(finished))
         self._refresh_summary_cache()
         self._autosave()
 
@@ -5285,6 +5436,10 @@ class Session:
                                  "个别 call_id 可能解析不到", layer_dir.name, len(lay_ev))
                 base_events.extend(lay_ev)
                 _chain_dirs.append(layer_dir)
+                # reasoning 回填：跨 root 语义化分支的基底 reasoning 写在其自身 sessions 根库里
+                _br = _sessions_root_of(layer_dir)
+                if _br not in getattr(s, "_rsn_extra_roots", ()):
+                    s._rsn_extra_roots = list(getattr(s, "_rsn_extra_roots", ())) + [_br]
                 # toollog 不再逐层合载（2026-10-09 二轮：repo 共享单文件，本文件已含全部层记录）
                 lay_lc = layer_dir / "llm_calls.jsonl"
                 if lay_lc.exists():
@@ -5332,6 +5487,12 @@ class Session:
                     s._load_recaps(_ld)                 # 各层基底轮 recap（链式，idx 对齐）
             else:
                 s.turns = []
+        # reasoning 回填（用户裁定 2026-12-06）：事件里被剥离的 reasoning 批量查表还原。
+        # 放在三条 load 分支汇合后——新格式/旧格式迁移/分支基底链共用一次；双轨安全（无标记不动）。
+        try:
+            s._fill_reasoning_from_db()
+        except Exception as e:
+            _LOG.warning("reasoning 回填失败（保留空值，不阻塞 load）：%s", e)
         s.llm_calls.set_path(llm_calls_path)  # 绑定 llm_calls（老存档无此文件则空建）
         s._summary_sig = ()  # 让首次 _refresh_summary_cache 重算
         # 陈旧 tier/fold 状态修剪（2026-10-09 分支失链实锤）：基底链断（branch_of 指向被改名的
@@ -5655,9 +5816,12 @@ def _replay_events(events: list) -> list:
             cur.git_head = e.get("git_head", "") or ""   # rewind 撞车检测用（旧档无此字段→空串=不拦）
         elif et == "step" and cur is not None:
             _chm = dict(e.get("changes") or [])   # 快照 diff 恢复（有变更的调用——重放进 ToolCall.changed）
-            cur.steps.append(Step(reasoning=e.get("reasoning", ""),
-                                  tool_calls=[ToolCall(call_id=c, changed=_chm.get(c) or [])
-                                    for c in e.get("call_ids", [])]))
+            _st = Step(reasoning=e.get("reasoning", ""),
+                       tool_calls=[ToolCall(call_id=c, changed=_chm.get(c) or [])
+                                   for c in e.get("call_ids", [])])
+            if e.get("rsn") and e.get("rsn_k"):
+                _st._rsn_k = e["rsn_k"]   # 瞬时：reasoning 在表里，load 后批量回填
+            cur.steps.append(_st)
         elif et == "turn_resume":
             # 中断轮恢复事件（resume_interrupted 发）：最后一个已归档 turn 弹回进行中状态。
             # 重放闭环：turn_end(中断) → turn_resume → step… → turn_end(最终)。
@@ -5670,6 +5834,8 @@ def _replay_events(events: list) -> list:
             if cur is not None:
                 cur.answer = e.get("answer", "")
                 cur.answer_reasoning = e.get("answer_reasoning", "")
+                if e.get("arsn") and e.get("arsn_k"):
+                    cur._arsn_k = e["arsn_k"]   # 瞬时：answer_reasoning 在表里，load 后批量回填
                 cur.summary = e.get("summary", "")
                 cur.changed = e.get("changed") or []   # 快照 diff 聚合（读档恢复——answer 补充渲染用）
                 turns.append(cur)

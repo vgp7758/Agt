@@ -403,6 +403,7 @@ def _openai_client(self) -> OpenAI:
 | hook_timeout_before_turn | **before_turn 检索钩子专用超时**（2026-09-21 用户裁定，v0.29.8）：默认 **60**、0=不限、损坏值兜底 60——入口钩子挂在主循环入口（用户发消息后最先跑），此前共用 300s 等待体验太差；超时同走部分组装。机制见 [workflow-hooks · before_turn 专用超时](../architecture/workflow-hooks.md#before_turn-钩子专用超时-60s2026-09-21-用户裁定v0298-发布) |
 | max_steps | **Agent react 循环执行上限的出厂默认**（缺省 **200**，下限 1；旧 50，2026-11-15 起构造时读盘、不再依赖启动链一次性恢复）——派活参数 > agent yml 声明 > 此键。详见下方子章节与 [multi-agent · 三级取值](../architecture/multi-agent.md#子-agent-步数上限三级取值派活-max_steps--声明-max_steps--默认-502026-10-07用户提案) |
 | tool_timeout | **工具执行超时的出厂默认**（缺省 10，1~7200 越界回退）——Agent 实例化时读作初始值；`set_tool_timeout(n)` 只改本实例、不回写盘。详见 [run-python · tool_timeout 实例级化](../features/run-python.md#tool_timeout-实例级化settings-存出厂默认agent-实例各持一份2026-11-15用户裁定commit-a8aeb44) |
+| condense_history_reasoning | **历史轮 reasoning 瘦身**（2026-12-06 用户裁定，默认 **true**）：非当前轮 `reasoning_content` 投影只留最后一句（当前轮恒全量；关 = 回落档位 rcap 截断）；热更新，`/context` 可见。详见下方子章节 |
 | 其余 | max_retries/temperature/enable_thinking/dump_projections（投影转储调试；**2026-10-15 起子 Agent 构造时同读此键跟随**，见下方双特殊段） |
 | repos_dir | **repos 数据根重定向**（2026-10-15）：`~/.agt/repos/` 整棵数据树可指到其它盘（仅认绝对路径）；**启动时求值一次、重启生效**，只改指向不搬数据。详见 [repos 数据根重定向](../features/repos-dir-redirect.md) |
 
@@ -455,6 +456,22 @@ def _openai_client(self) -> OpenAI:
 **max_steps 病灶与根治（16bab58）**：此前盘上值只在**进程启动时**由恢复链盖一次，而 `chat.py build_agent` 两个构造点**硬编码 `max_steps=50`**——实例重建时 50 回归，设置页热应用的值被冲掉（用户实锤：盘存 250、实例 50，「改了以后重新打开又变回 50」）。修复后 `chat.py` 不再传参、构造时读盘（无键缺省 200），取值链实现同步改 `None` 语义（派活/声明有值才传）。全链路与验证见 [multi-agent · 三级取值后记](../architecture/multi-agent.md#后记兜底-50-改出厂默认读盘-200治设置页改了又变回-502026-11-15用户裁定commit-16bab58)；tool_timeout 实例级化详见 [run-python · tool_timeout 实例级化](../features/run-python.md#tool_timeout-实例级化settings-存出厂默认agent-实例各持一份2026-11-15用户裁定commit-a8aeb44)。
 
 > 注意别与 `Session.max_steps_per_turn`（投影窗口保留步数，默认同为 200）混淆——同名不同物，见 [context-engine](../architecture/context-engine.md#后记二折叠语义重做首窗-200--每次折-100--触发线递进2026-10-23--三用户裁定已落地)。
+
+### condense_history_reasoning：历史轮 reasoning 瘦身开关（2026-12-06，用户裁定）
+
+`"condense_history_reasoning": true`（**默认开**，键缺失=true，`config.load_condense_history_reasoning()` 读盘异常也兜底 True）——历史轮（非当前轮）的 `reasoning_content` 投影时**只保留最后一句**，当前轮 reasoning 恒全量。用户判断：历史轮成果已沉淀为 answer 与工具调用，reasoning 膨胀快、对当前轮 CoT 价值有限（2026-12-06 裁定）。
+
+| 通道 | 行为 |
+|---|---|
+| 设置页 | 「运行时」→「执行与上下文」复选框「历史轮 reasoning 瘦身（非当前轮只留最后一句）」，随运行时单按钮保存（`saveRuntime` → `apply_config`） |
+| `/config` | `condense_history_reasoning true/false` 特殊段（src/commands.py）——写盘 + `session._frozen_renders.clear()`，**即时生效免 /restart** |
+| `/context` | 折叠计划行显示 `condense_history_reasoning=开/关` |
+
+- **关闭后**回旧行为：档1 原样 / 档2+ 按 `rcap` 截断（不是「全量」——全量只对当前轮）
+- **存档不受影响**：`events.jsonl` reasoning 原文完整，仍可 `recall_turn` 找回（与捕获级 20K 截断不同）
+- 引擎侧改动（session/llm_client/config）需 `/restart`；开关本身是热更新
+
+机制（末句提取窗口、五个投影落点、估算口径一致、缓存 key 加瘦身位）详见 [context-engine · 历史轮 reasoning 瘦身](../architecture/context-engine.md#历史轮-reasoning-瘦身condense_history_reasoning默认开2026-12-06用户裁定)。
 
 ## 网络韧性配置：分级超时（read/connect/write）+ 断网等网（2026-09-26 / 09-28 扩）
 

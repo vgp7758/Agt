@@ -555,7 +555,7 @@ llm_calls 附投影分布（本节三项之一）首日即被用户实测抓出*
 
 **渲染字符缓存（字符口径的地基，新基建）**：SQLite 旁车 `sessions/render_chars.db`——键 `<session层级id>-<turn_idx>` → **五级渲染字符数** + base 指纹。巡检查表定型；miss 现算补写（自愈）；**每轮完成异步预计算**（finish_turn 后台线程——下轮巡检零 miss）；base 变化（切模型）指纹不匹配自动重算。**键形态后升级为四段参数键 `<prefix>-<base>-<detail_step>-<turn_idx>`**（2026-10，见下方后记四——参数进键后切模型回切零重算，值内 base 指纹降级为防御残留行的自愈检查）。
 
-**档2+ reasoning 压缩（2026-10-13 同轮，用户插话）**：档1 reasoning 原样（核心思考保全）；档2+ `rcap = 该档基础值 × 3/4`（下限 120）截断 + `…(+N字，完整可 recall)` 尾注——step reasoning 与 answer_reasoning 双落点；frozen 渲染缓存 key 含 base，档位变化天然失效重渲染。
+**档2+ reasoning 压缩（2026-10-13 同轮，用户插话）**：档1 reasoning 原样（核心思考保全）；档2+ `rcap = 该档基础值 × 3/4`（下限 120）截断 + `…(+N字，完整可 recall)` 尾注——step reasoning 与 answer_reasoning 双落点；frozen 渲染缓存 key 含 base，档位变化天然失效重渲染。**⚠️ 2026-12-06 起**：历史轮 reasoning 瘦身开关（`condense_history_reasoning`，默认开）打开时 `_hist_reasoning` **先走末句口径、rcap 不生效**，rcap 仅在关闭时生效——见 [历史轮 reasoning 瘦身](#历史轮-reasoning-瘦身condense_history_reasoning默认开2026-12-06用户裁定)。
 
 **配置键**（src/config.py）：`tiering_mode`（默认空）、`tier_char_ratio`（默认 0.4）。旧 `tier_steps` / `tier1_flush_steps` 保留兼容、**不再参与触发**。steps 模式 **max_level 钉 4** 不变（阶梯位置固定：档k = level k，工具折叠档 = 第 5 级起）。详见 [config-and-models · tiering_mode](../guides/config-and-models.md#tiering_modesteps-确定性阶梯开关2026-10-10用户提案commit-ed6ab2d)。
 
@@ -824,6 +824,79 @@ decide 强制重算 / _chat_msgs 顺序）。
 **生效与收尾**：改的是引擎层，待 `/restart` 生效；commit 已落本地，push 挂 `push-retry-group-steps` 定时任务（10 分钟周期）网络恢复自动补推。
 
 **对 t877_s51 类诊断的影响**：触发条件不变（开启衰减才有组边界回缩，默认 detail_step=0 仍恒不回缩，见上节），只是断点密度降为 1/5、组号差算式换用 50——诊断口诀「断点位置乱跳 → 查衰减参数」照旧适用，诊断链见 [cache-tools · 诊断链闭环](../features/cache-tools.md#诊断链闭环断点本身正常根因--全局-detail_step15-的轮内小毕业2026-09-15-同日二轮commit-4ad2812)。
+
+## 历史轮 reasoning 瘦身：condense_history_reasoning（默认开，2026-12-06，用户裁定）
+
+**用户判断（提案原话精神）**：「上下文中最需要完整保留思考的主要是**当前轮**，历史轮的成果基本已沉淀为 answer 和工具调用；reasoning 膨胀快、对当前轮 CoT 价值有限——非当前轮的 reasoning_content 只保留最后一句，上下文应该涨得很慢。」
+
+这是思考侧的第二道闸，与[捕获级瘦身](#与捕获级瘦身的分工-condense-reasoning)互补：**捕获级治「单条爆表」，本机制治「历史累积」**。
+
+**开关**：settings.json `condense_history_reasoning`（`config.load_condense_history_reasoning()`，**默认 True**，键缺失=true；读盘异常也兜底 True）。设置页「运行时 · 执行与上下文」复选框「历史轮 reasoning 瘦身（非当前轮只留最后一句）」；`/config condense_history_reasoning false` 可关。
+
+| 状态 | 历史轮 reasoning 投影 | 当前轮 |
+|---|---|---|
+| **开（默认）** | 只留**最后一句**（无阈值，无条件） | 恒全量 |
+| 关 | 旧行为：档1 原样 / 档2+ `rcap = base×3/4` 截断 + `…(+N字，完整可 recall)` 尾注 | 恒全量 |
+
+### 末句提取：`llm_client.condense_to_last_sentence`
+
+无阈值、纯函数（src/llm_client.py L238），与捕获级 `_condense_reasoning` 共用句界思路但**窗口更大（`_HIST_SENT_WIN = 4000`）**：
+
+| 尾部 4000 字窗口内句末标点数 | 结果 |
+|---|---|
+| ≥2 | 取最后一句（倒数第二个界之后 → 末尾） |
+| 1 | 界后全文（即最后一句，开头可能被窗口截掉） |
+| 0（无标点 / 单句超长） | 退化为保留末尾 `keep_tail = 600` 字 |
+| 空文本 | 原样返回 |
+
+句末标点集 `[。！？.!?]`；**不加任何「已丢弃 N 字」标注**（用户裁定：这类标记对模型是噪声），原始长度只进 warning 日志。
+
+### 五个投影落点（统一走 `session._hist_reasoning`，src/session.py L1539）
+
+| 落点 | 位置 | 说明 |
+|---|---|---|
+| 窗口路径 answer_reasoning | `_history_window_msgs`（L1574 / L1589 两分支） | 无 `max_effective_context_window` 时的窗口投影 |
+| 冻结渲染 answer_reasoning | `_render_turn_frozen`（L3300，带 rcap） | 分档投影主路径 |
+| 渲染字符计算 | L3556（`_count_chars` 路径） | 与渲染同口径，统计不虚高 |
+| step reasoning | `_steps_to_messages`（L4528，仅历史轮分支；当前轮分支原样） | 同轮内的思考链也一并瘦身 |
+| 估算口径 | `_shape_weight_tables` 内 `_rz()`（L2595-2599） | 升档/折叠决策按末句口径计 reasoning |
+
+**为什么必须改估算口径**：渲染已瘦而估算仍按原长，「reasoning 高估 → 升档/折叠偏早」，瘦身省下的空间会被过早激进折叠吃掉。开关位在 `_shape_weight_tables` 与 `_frozen_renders` key 里各出现一次，保证「决策口径 = 渲染口径」。
+
+### 缓存与生效
+
+- **冻结渲染缓存 key 加瘦身位**：`key = (level, fold, detail_base, detail_step, _cond_r)`（L3273-3274）——开关一变，所有轮按新形态重渲染（不会出现新旧形态混排的半瘦状态）
+- **切换即清缓存**：`/config` 特殊段（src/commands.py L840-853）写盘 + `agent.session._frozen_renders.clear()`——**即时生效，无需 /restart**；设置页 `apply_config` 同路径
+- `/context` 尾部折叠计划行追加 `condense_history_reasoning=开|关`（src/commands.py L2533）
+
+### 存档不受影响
+
+`events.jsonl` 里的 reasoning **原文完整保留**（瘦身只在投影时做，不落盘）——`recall_turn(contains_reasoning=True)` 仍可找回全文。这与捕获级 `_condense_reasoning`（响应出口截断、存档里就是末句）**关键差异**，排障时注意区分「投影里没有」≠「存档里没有」。
+
+### 与捕获级瘦身的分工：`_condense_reasoning`
+
+| 维度 | 捕获级 `_condense_reasoning` | 历史轮瘦身 `condense_to_last_sentence` |
+|---|---|---|
+| 触发 | 阈值（`_REASONING_TRUNCATE_CHARS = 20000`，0=关） | 无阈值，历史轮投影点无条件调用 |
+| 落点 | 响应出口 `_postprocess_response`（早于存 Step/answer_reasoning） | 投影装配（晚于存档） |
+| 治什么 | 循环思考把单条 reasoning 顶到几十万字、压垮上游（basalt 400 invalid json） | 历史轮 reasoning 随轮数线性膨胀 |
+| 存档 | 已截断（原长只进日志） | 完整 |
+
+两者叠加后 reasoning 对上下文增长的贡献基本归平（当前轮全量 + 历史轮≈一句话/步）。
+
+### 验证（全绿）
+
+- `test/test_history_reasoning_condense.py` **16/16**：末句提取四态 / 默认值 / 历史轮投影只留末句 / 存档原文不动 / 开关关回旧行为 / 当前轮全量 / 估算口径一致
+- 既有 `test/test_reasoning_condense.py` 13/13 无回归
+- Playwright 真页面（9000）：设置页复选框存在、文案正确、**默认勾选**、控制台 0 报错
+- `dict.json` 858 条校验通过（新开关中英双语条目）
+
+### 注意事项
+
+- 改的是引擎层（session.py/llm_client.py/config.py 已 `/restart` 生效）；设置页复选框静态热更新——**旧进程还不认识该键时拨动+保存不生效**，重启后正常
+- 重启后首轮投影会略慢（全部历史轮按新形态重渲染 + 缓存重建），之后进入常态慢增长曲线
+- 子 Agent 走同一投影路径，**无需单独配置**
+- 与[分档投影](#steps-分档模式确定性阶梯2026-10-10-用户提案-commit-ed6ab2d2026-10-13-触发口径改字符数)的 `rcap` 关系：开关开时 `_hist_reasoning` **先走末句、rcap 不生效**；关时回落到 rcap 阶梯。两者不是叠加关系
 
 ## 手动切模型 → 投影全量重刷：invalidate_projection（2026-09-30，用户提案，commit ce8ed57）
 

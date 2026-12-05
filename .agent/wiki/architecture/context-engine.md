@@ -898,6 +898,35 @@ decide 强制重算 / _chat_msgs 顺序）。
 - 子 Agent 走同一投影路径，**无需单独配置**
 - 与[分档投影](#steps-分档模式确定性阶梯2026-10-10-用户提案-commit-ed6ab2d2026-10-13-触发口径改字符数)的 `rcap` 关系：开关开时 `_hist_reasoning` **先走末句、rcap 不生效**；关时回落到 rcap 阶梯。两者不是叠加关系
 
+## reasoning 入表 render_chars.db：events 剥离 + 查表回填，session load 提速 2.12x（2026-12，commit 2113295）
+
+**职责与动机**：长会话（aa 54MB / 2588 轮）的 reasoning 内联在 `events.jsonl`，`Session.load` 回放慢（13.27s）且 reasoning 体积膨胀快。把 reasoning 从 events **剥离进 SQLite 旁车表**、load 时**查表回填**——投影逐字节不变，但 load 提速 **2.12x**、events 大幅瘦身。与 [历史轮 reasoning 瘦身](#历史轮-reasoning-瘦身condense_history_reasoning默认开2026-12-06用户裁定) 是两道不同的闸：**那道治投影膨胀（存档原文完整），这道治存档/load 膨胀（存档改形态、load 回填保证投影一致）**。
+
+**库与表**：`_rsn_db` 复用 [渲染字符缓存](#steps-分档模式确定性阶梯2026-10-10-用户提案-commit-ed6ab2d2026-10-13-触发口径改字符数) 的 `sessions/render_chars.db`（**WAL 同库共享**），新建 `step_rsn` / `turn_rsn` 两表。
+
+**写侧（src/session.py）**：
+- `add_step` / `finish_turn` 写表 + 剥离事件内联 reasoning：事件里只留 `rsn`/`arsn` 标记 + `rsn_k`/`arsn_k` 键 + tail 预计算
+- 写表失败自动降级回内联形态——**不丢数据**
+
+**读侧（src/session.py）**：
+- `_replay_events` 回放时记录瞬时键；`Session.load` 汇合后 `_fill_reasoning_from_db` **分块 500 批量回填**
+- 旧档双轨兼容（内联 + 查表）；支持跨目录分支基底查表（`_rsn_extra_roots`）；no-such-table 静默降级
+- 回填 miss：留空 + warning，不阻塞 load（与存档坏行同级容忍）
+- `_rsn_k`/`_arsn_k` 回填后从 `__dict__` 弹出，避免外部序列化带出
+
+**迁移脚本（tools/backfill_reasoning_db.py）**：存量 events 补录进表；幂等 `INSERT OR REPLACE`；**不重写 events.jsonl**；支持 `--dry-run` / `--session`。
+
+**验证（2026-12-06 施工轮）**：
+- 静态：3 文件 py_diag 无诊断、py_compile RC=0
+- 测试：`test_reasoning_db` **25/25**、`test_history_reasoning_condense` 16/16、`test_reasoning_condense` 13/13 全绿
+- 真实 aa 隔离 load（54MB events，临时 workspace，未碰生产）：**13.27s → 6.27s（2.12x，省 7.0s）**；events 54.0 → 9.7 MB；入表 step=20679 / turn=1755
+- 抽首/中/尾 3 轮：reasoning / answer_reasoning / `_hist_reasoning` 投影输出**逐字节一致**
+
+**注意事项 / 遗留**：
+- **存量会话不自动获益**：旧档 events 仍内联 reasoning，需人工补录 `python tools/backfill_reasoning_db.py <sessions_root>`；旧档本体不重写、体积仍大（施工牌红线：不重写 events）——**只有新写入轮才走剥离路径**。是否对生产 aa 跑迁移 + 重写 events 待主 Agent/用户决策
+- 回填 miss 容忍是设计预期，不是故障
+- 引擎层改动，`/restart` 生效；相关文件 `src/session.py`、`tools/backfill_reasoning_db.py`、`test/test_reasoning_db.py`
+
 ## 手动切模型 → 投影全量重刷：invalidate_projection（2026-09-30，用户提案，commit ce8ed57）
 
 **提案原话**：手动换模型时，「按照 event.jsonl 和该 provider 的 profile 条件把投影按照新规则整个重新刷一遍」。

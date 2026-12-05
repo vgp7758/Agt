@@ -22,6 +22,12 @@
 
 memories/ 三类记忆、episodic 召回流水线与 `/memory` 管理页见 [长期记忆](../features/longterm-memory.md)。branches/ 分支目录（`/branch` 从主线任意轮带记忆开支线，读侧引用式合成、写侧隔离）见 [session 分支机制](../features/session-branching.md)。
 
+### reasoning 不再内联 events.jsonl（2026-12，commit 2113295）
+
+上表 `events.jsonl` 里，**新写入轮**的 reasoning 已剥离进旁车 SQLite `sessions/render_chars.db`（`step_rsn`/`turn_rsn` 两表，与渲染字符缓存同库 WAL 共享），事件只留 `rsn`/`arsn` 标记 + 键；`Session.load` 查表回填，投影逐字节一致。收益：aa 54MB events → 9.7MB、load 13.27s → 6.27s（2.12x）。
+
+**排障要点**：新会话 events 里看不到 reasoning 属正常（在旁车表里），别怀疑丢失；**旧档仍内联、本体不重写**，需人工跑 `python tools/backfill_reasoning_db.py <sessions_root>` 补录才获益（幂等、不重写 events）。详见 [context-engine · reasoning 入表](../architecture/context-engine.md#reasoning-入表-render_charsdbevents-剥离--查表回填session-load-提速-212x2026-12commit-2113295)。
+
 ## 存档写盘容错：session 落盘失败不再阻塞 react（2026-09-02，commit e5f2733）
 
 **症状（用户报告，night_tasks #1）**：session 里写的几个 jsonl / json 文件（toollog.jsonl / events.jsonl / meta.json / _origin.txt）写入失败时直接异常、阻塞 react 运作。

@@ -165,12 +165,14 @@ details summary { color:var(--muted); cursor:pointer; font-size:12px; margin-top
     <label>jev_api_token <input id="cfg_jev_api_token" type="password" placeholder="（服务无鉴权可留空）" title="自建 Jev 服务带鉴权时填（请求头 Authorization: Bearer）"></label>
 
     <div class="rt-group">执行与上下文</div>
+    <label title="用户中途插话（忙时发送消息）如何响应。边界响应=等当前推理/工具调用结束后、下一步才带上插话（Claude Code 做法，默认，最稳）；立刻响应=插话立即打断点：正在跑的 run_python/run_shell 转后台、sleep/wait_until 立即返回，模型正在推理则取消本步并带插话重推（WorkBuddy 做法，代价是打断当前推理、可能产生一次废调用）。">插话响应 <select id="cfg_interrupt_mode"><option value="boundary">边界响应（等当前步结束，默认）</option><option value="immediate">立刻响应（打断当前步/工具）</option></select></label>
     <label>tool_timeout(秒) <input id="cfg_tool_timeout" type="number" min="1" max="7200" title="run_python/run_shell/run_script 的执行超时【出厂默认】：新 Agent 实例化时继承此值；运行中各 Agent 用 set_tool_timeout 独立调整（互不影响、不回写）"></label>
     <label>分档上限 max_level <input id="cfg_max_level" type="number" min="1" title="分档投影的最高档位（默认4）；超过此级别的老 turn 不再压缩，保住前缀缓存"></label>
     <label title="投影分档算法：保守压缩（默认）= 轮数卫生毕业 + 体积压力收敛（现行算法）；steps 固定阶梯 = 按步数的确定性分档。切到 steps 按阶梯规则从零重建当前 session 档位；切回保守压缩保留当前档位续跑。">分档算法 <select id="cfg_tiering_mode"><option value="">保守压缩（默认）</option><option value="steps">steps 固定阶梯</option></select></label>
     <label>步距衰减 base <input id="cfg_detail_base" type="number" min="50" placeholder="自动（按窗口推导）" title="工具结果摘要的初始字数上限（档1 base）。留空=按 max_effective_context_window 自动推导；填写则显式固定"></label>
     <label>保命窗口 panic <input id="cfg_panic_window" type="number" min="0" step="10000" title="轮内保命阀阈值（token）。0=三层链默认（模型卡片 panic_context_window > 卡片窗口×2）；设值=全局显式覆盖所有模型"></label>
     <label title="超深档（真实档位超过 max_level）的早期轮：工具调用过程整体折叠成一行，保留最终回复原文与 reasoning 原文。完整过程仍在存档可 recall。"><input id="cfg_fold_deep_tools" type="checkbox"> 折叠早期工具调用（超深档轮只留结论）</label>
+    <label title="历史轮（非当前轮）的 reasoning 瘦身：只保留最后一句——历史轮成果已沉淀为 answer 与工具调用，reasoning 膨胀快、对当前轮 CoT 价值有限；当前轮 reasoning 恒全量。关闭后按档位截断（档1 原样 / 档2+ rcap）。存档不受影响，仍可 recall。"><input id="cfg_condense_history_reasoning" type="checkbox"> 历史轮 reasoning 瘦身（非当前轮只留最后一句）</label>
     <label title="每次向 LLM 发送请求时，将完整投影（messages）以纯文本保存到 sessions/&lt;name&gt;/projections/ 目录，方便调试上下文工程。"><input id="cfg_dump_projections" type="checkbox"> 投影转储（调试用）</label>
     <label title="把 repos 数据根从默认 ~/.agt/repos 重定向到其它目录。只改指向不搬数据：先停实例 → robocopy 搬子目录 → 设置新路径 → 重启生效；清空=回默认。"><input id="cfg_repos_dir" type="text" style="width:260px" placeholder="默认 ~/.agt/repos（留空）"> repos 数据根重定向（重启生效）</label>
     <label title="运行时是否向「支持思考」的模型下发 enable_thinking=true。仅对模型管理里勾了 thinking 能力的模型生效。"><input id="cfg_enable_thinking" type="checkbox"> enable_thinking（运行时开关）</label>
@@ -370,6 +372,8 @@ function fillSettingsForm(v){
   document.getElementById('cfg_detail_base').value = v.detail_base_source === '显式' ? (v.detail_base || '') : '';
   document.getElementById('cfg_panic_window').value = v.panic_context_window ?? 0;
   document.getElementById('cfg_fold_deep_tools').checked = !!v.fold_deep_tools;
+  document.getElementById('cfg_condense_history_reasoning').checked = v.condense_history_reasoning !== false;   // 默认开（键缺失=true）
+  document.getElementById('cfg_interrupt_mode').value = v.interrupt_mode || 'boundary';
 }
 async function saveRuntime(){
   const values={
@@ -386,6 +390,8 @@ async function saveRuntime(){
     tiering_mode: document.getElementById('cfg_tiering_mode').value,
     panic_context_window: parseInt(document.getElementById('cfg_panic_window').value)||0,
     fold_deep_tools: document.getElementById('cfg_fold_deep_tools').checked,
+    condense_history_reasoning: document.getElementById('cfg_condense_history_reasoning').checked,
+    interrupt_mode: document.getElementById('cfg_interrupt_mode').value,
     jev_base_url: document.getElementById('cfg_jev_base_url').value.trim(),
     jev_api_token: document.getElementById('cfg_jev_api_token').value.trim(),
   };
@@ -423,6 +429,8 @@ function renderModelList(){
         ${isDefault ? '<span class="mi-badge default">✓ 默认</span>' : ''}
         ${thinking ? `<span class="mi-badge thinking">🧠 ${thinkTier||'thinking'}</span>` : ''}
         ${vision ? '<span class="mi-badge vision">👁 vision</span>' : ''}
+        ${m.prompt_cache_mode==='explicit' ? '<span class="mi-badge" title="显式缓存：请求发 prompt_cache_options + 投影打断点（仅 GPT-5.6+ 等官方端点支持）">📌 explicit缓存</span>' : ''}
+        ${m.prompt_cache_breakpoints ? '<span class="mi-badge" title="只打缓存断点标记，不发 options（给 basalt/Strata 等自定义端点铺路）">🏷 断点标记</span>' : ''}
         <button class="mi-del" onclick="delete _modelData.models['${escName}'];renderModelList()" title="删除">×</button>
       </div>
       <div class="mi-row">
@@ -464,6 +472,17 @@ function renderModelList(){
           <option value="adopt" ${(m.tier_policy||'adopt')==='adopt'?'selected':''}>⚡采用记录形态（默认）</option>
           <option value="recalc" ${m.tier_policy==='recalc'?'selected':''}>🔁每次重算定型</option>
         </select>
+      </div>
+      <div class="mi-row">
+        <select title="显式提示词缓存模式：默认=不介入（走 provider 自动缓存）；explicit=请求带 prompt_cache_options={mode:explicit} 且投影在稳定段打 prompt_cache_breakpoint。⚠️ 只有 OpenAI GPT-5.6+ 等支持该参数的端点可开，老 provider 会 400"
+          onchange="_modelData.models['${escName}'].prompt_cache_mode=this.value||undefined;renderModelList()" style="width:190px">
+          <option value="" ${!m.prompt_cache_mode?'selected':''}>缓存：默认（自动）</option>
+          <option value="explicit" ${m.prompt_cache_mode==='explicit'?'selected':''}>缓存：explicit（官方全套）</option>
+        </select>
+        <label class="mi-check" title="只打断点标记、不发 prompt_cache_options：给 basalt/Strata 这类自定义端点用（当前 Strata 忽略该字段，上游支持后自动生效）。可与 explicit 同开">
+          <input type="checkbox" ${m.prompt_cache_breakpoints?'checked':''} onchange="_modelData.models['${escName}'].prompt_cache_breakpoints=this.checked||undefined;renderModelList()"> 打缓存断点标记
+        </label>
+        <input value="${esc(m.prompt_cache_key||'')}" placeholder="cache key 模板(空=自动生成)" onchange="_modelData.models['${escName}'].prompt_cache_key=this.value||undefined" title="稳定 prompt_cache_key 的模板，支持 {model}/{session}/{ts} 占位；留空=框架首次使用时生成并持久化到会话目录" style="flex:1;min-width:190px">
       </div>
       <div class="mi-row">
         <input value="${esc(m.desc||'')}" placeholder="描述（显示用，会拼进模型下拉框）" onchange="_modelData.models['${escName}'].desc=this.value" style="flex:1;min-width:0">

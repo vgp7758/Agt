@@ -3197,6 +3197,17 @@ async def _handle_user_input(ws, agent, raw, queue, loop, registry, client=None)
         return
     if isinstance(_d, dict) and _d.get("action") == "stop":
         agent._stop_flag = True
+        # 连带终止 run_python/run_shell 子进程（前台 + 已转后台）——terminate/wait 是阻塞操作，
+        # 丢线程池避免卡住 WS 事件循环；agent 步边界也会兜底清理，双保险幂等。
+        try:
+            import asyncio as _asio
+            from real_tools import stop_agent_processes
+            _killed = await _asio.to_thread(stop_agent_processes, agent)
+            await _send(ws, {"type": "system",
+                             "text": "⏹ 已请求停止…" + (f"（已连带终止 {len(_killed)} 个子进程）" if _killed else "")})
+            return
+        except Exception:
+            pass
         await _send(ws, {"type": "system", "text": "⏹ 已请求停止…"})
         return
     if isinstance(_d, dict) and _d.get("action") == "ask":

@@ -180,6 +180,8 @@
  "执行与上下文": "Execution & context",
  "投影转储（调试用）": "Projection dump (debug)",
  "折叠早期工具调用（超深档轮只留结论）": "Fold early tool calls (deep-tier turns keep conclusions only)",
+ "历史轮 reasoning 瘦身（非当前轮只留最后一句）": "Condense history reasoning (non-current turns keep last sentence only)",
+ "历史轮（非当前轮）的 reasoning 瘦身：只保留最后一句——历史轮成果已沉淀为 answer 与工具调用，reasoning 膨胀快、对当前轮 CoT 价值有限；当前轮 reasoning 恒全量。关闭后按档位截断（档1 原样 / 档2+ rcap）。存档不受影响，仍可 recall。": "Condense reasoning of past turns (non-current): keep only the last sentence — past turns' outcomes have settled into answers and tool calls, while reasoning bloats fast with limited CoT value for the current turn. Current-turn reasoning is always kept in full. Off = tier-based truncation (tier 1 verbatim / tier 2+ rcap). Archive unaffected; full text still recallable.",
  "挂起 react：下一步开始前暂停（再点恢复）": "Hold react: pause before next step (click again to resume)",
  "按模型名 / model id / base_url 搜索并定位卡片": "Search by model name / id / base_url and locate the card",
  "探测 /api/status 成功才注册（与 remote_connect 工具同链）· Enter 提交": "Registers only if /api/status responds (same chain as the remote_connect tool) · Enter to submit",
@@ -848,5 +850,9 @@
  "识别中…": "Recognizing…",
  "点击结束录音（静音也会自动结束）": "Click to stop recording (silence also stops it)",
  "语音输入：点一下开始说话，文字边说边填进输入框（用的是跑 agt 那台机器的麦克风）": "Voice input: click and speak; text fills the input box as you talk (uses the mic of the machine running agt)",
+ "插话响应": "Interjection response",
+ "边界响应（等当前步结束，默认）": "At step boundary (wait for current step, default)",
+ "立刻响应（打断当前步/工具）": "Immediate (interrupt current step/tool)",
+ "用户中途插话（忙时发送消息）如何响应。边界响应=等当前推理/工具调用结束后、下一步才带上插话（Claude Code 做法，默认，最稳）；立刻响应=插话立即打断点：正在跑的 run_python/run_shell 转后台、sleep/wait_until 立即返回，模型正在推理则取消本步并带插话重推（WorkBuddy 做法，代价是打断当前推理、可能产生一次废调用）。": "How to respond to mid-turn user interjections. At boundary = wait for current inference/tool call to finish, then include the interjection in the next step (Claude Code style, default, safest). Immediate = interjection breaks right away: running run_python/run_shell goes to background, sleep/wait_until returns early, and in-progress inference is cancelled then re-run with the interjection (WorkBuddy style; trade-off is interrupting current inference, possibly wasting one call).",
  "本地向量栈服务端口（0=禁用；>0 时本机所有 agt 实例共享 hub 里的一份 embedding 模型，省 N×~560MB 内存）": "Local vector-stack hub port (0=disabled; >0 lets all local agt instances share one embedding model in the hub, saving N×~560MB)"
 }

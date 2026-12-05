@@ -59,6 +59,12 @@ def sleep(seconds: float, wake_on_message: bool = True) -> str:
                         f"——工具已收回，任务中止。")
             if getattr(owner, "_stop_flag", False):
                 return f"[已停止] 用户停止了本轮，等待提前结束（已等 {slept:g}/{s:g} 秒）。"
+            # 立刻响应模式：用户插话置位 _interrupt_event → 立即结束等待（插话在下一步注入）
+            _ie = getattr(owner, "_interrupt_event", None)
+            if (_ie is not None and getattr(owner, "interrupt_mode", "boundary") == "immediate"
+                    and _ie.is_set()):
+                return (f"[已打断] 用户插话，等待提前结束（已等 {slept:g}/{s:g} 秒）。"
+                        f"插话已在上下文里，请先处理；仍要等可重新调用 sleep。")
             if wake and _has_new(owner, pend_m0, inb_m0):
                 return _woke_text(owner, pend_m0[0], inb_m0[0], slept, s)
         piece = min(0.5, s - slept)

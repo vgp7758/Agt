@@ -45,6 +45,20 @@ _TURNSTEP_CTX: contextvars.ContextVar = contextvars.ContextVar("agt_llm_turnstep
 # 线程隔离：钩子/工作流/子 Agent 各自线程内取值，互不干扰。
 _CHAIN_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("agt_llm_chain_override", default=None)
 
+# 插话立刻响应（设置页 interrupt_mode=immediate）：react 主调用可传 cancel_event（threading.Event）。
+# 置位后流式读取中途抛 LLMCancelled，agent 捕获后清事件、带插话重推本步。
+# 继承 BaseException 而非 Exception——确保回退链的所有 `except Exception` 不会截住它继续换模型重试。
+# 用 ContextVar 而非实例属性：utility client 被多线程共用，实例属性会互相覆盖（同 _SCENE_CTX 的理由）。
+class LLMCancelled(BaseException):
+    """本次 LLM 调用被用户插话取消（立刻响应模式）。携带已收到的部分文本供 UI 可选展示。"""
+
+    def __init__(self, partial: str = ""):
+        super().__init__("LLM 调用被用户插话取消")
+        self.partial = partial
+
+
+_CANCEL_CTX: contextvars.ContextVar = contextvars.ContextVar("agt_llm_cancel_event", default=None)
+
 # ===== 前端日志面板通道：把 WARNING/ERROR 级日志转发给 UI（回退/限流/截断等此前只进文件）=====
 _LOG_SINKS: list = []          # callable(level_str, msg, scene)——由 build_agent 注册（主 Agent 的 llm_log 事件广播）
 _LOG_SINK_HANDLER = None
@@ -92,6 +106,15 @@ def set_log_sink(fn) -> None:
 # finish_reason=length 时加倍重试（封顶 _MAX_TOKENS_CAP）。
 _REASONING_DEFAULT_MAX_TOKENS = 8192
 _MAX_TOKENS_CAP = 16384
+
+# —— 超长 reasoning 瘦身（2026-12-05 用户裁定）——
+# 推理模型陷入思考循环时 reasoning 可顶满 max_tokens（实测 108735 字符 / 65k token），
+# 写进 history 后每轮请求体膨胀到几十万~上百万字符，直接压垮上游（basalt 400 invalid json）。
+# 截断在 _postprocess_response（所有响应的统一出口）做，早于 Agent 存 Step / answer_reasoning，
+# 因此 events.jsonl、history 投影、recall、向量索引全部自动受益；_record_call 在其之前记录
+# 原始长度，诊断信息不丢。策略：超阈值只保留最后一句，前面直接丢弃。
+_REASONING_TRUNCATE_CHARS = 20000   # 超过此字符数触发；0 = 关闭截断
+_REASONING_KEEP_TAIL_CHARS = 600    # 兜底：末句超过此长度时只取末尾这么多余留
 
 
 def _bump_max_tokens(cur):
@@ -181,6 +204,56 @@ def _parse_dsml_calls(content: str) -> Optional[tuple[str, list[dict]]]:
     return cleaned, calls
 
 
+def _condense_reasoning(text: str) -> str:
+    """超长思考瘦身：超过 _REASONING_TRUNCATE_CHARS 字，只保留最后一句，前面直接丢弃。
+
+    定位：陷入循环的 reasoning（反复复述同一段、顶满 65k token）绝大部分是噪声，只有收尾句
+    可能带结论。整段写进 history 会把后续每轮请求体撑爆，压垮上游 provider（basalt 400
+    invalid json / proxy 才能过）。此处在响应出口截断——比 history 投影更靠前，一处覆盖全部
+    下游（Step / answer_reasoning / events / 投影 / recall / 向量索引）。
+
+    末句提取：按中英文句末标点（。！？.!? + 换行）从后往前切最后一句；若无标点或该句本身
+    仍超 _REASONING_KEEP_TAIL_CHARS，则退化为保留末尾 N 字符。投影里只放纯末句——不加任何
+    "已丢弃 N 字"之类的说明（用户裁定 2026-12-06：这类标记对模型是噪声）；原始长度与丢弃
+    量只记在 warning 日志里，诊断信息不丢。
+    """
+    if not _REASONING_TRUNCATE_CHARS or not text or len(text) <= _REASONING_TRUNCATE_CHARS:
+        return text
+    n_raw = len(text)
+    # 只在末尾窗口内找句子边界：窗口内 ≥2 个句末标点 → 取倒数第二个之后到末尾（即最后一句）；
+    # 少于 2 个（末句超长 / 无标点）→ 退化为窗口末尾全文。窗口本身已限制长度，无需再截断。
+    # 窗口不超过阈值本身（阈值可配置到小于 KEEP_TAIL_CHARS，此时不能用更长的窗口兜底，
+    # 否则"超 1 字触发截断"反而原样返回）。正常配置 20000 > 600 时等价于 KEEP_TAIL_CHARS。
+    _win = min(_REASONING_KEEP_TAIL_CHARS, _REASONING_TRUNCATE_CHARS)
+    window = text[-_win:]
+    ends = [m.end() for m in re.finditer(r"[。！？.!?]", window)]
+    tail = window[ends[-2]:].strip() if len(ends) >= 2 else window.strip()
+    _LOG.warning("超长 reasoning 已瘦身：%d→%d 字（前段丢弃，仅留末句）", n_raw, len(tail))
+    return tail
+
+
+_HIST_SENT_WIN = 4000   # 历史轮瘦身找句界的尾部窗口：防单句超长仍爆炸
+
+
+def condense_to_last_sentence(text: str, keep_tail: int = _REASONING_KEEP_TAIL_CHARS) -> str:
+    """只保留最后一句（历史轮 reasoning 瘦身用，用户裁定 2026-12-06）。
+
+    历史轮成果已沉淀为 answer 与工具调用，reasoning 膨胀快、对当前轮 CoT 价值有限——
+    投影时只留最后一句（收尾句）。与 _condense_reasoning（响应出口、阈值触发）不同，
+    本函数无阈值：由历史轮投影点无条件调用。句界查找同上（句末标点），窗口更大
+    （4000 字）：≥2 个界 → 取最后一句；1 个界 → 界后全文（即最后一句，开头可能被
+    窗口截掉）；无界 → 退化为保留末尾 keep_tail 字符。空文本原样返回。"""
+    if not text:
+        return text
+    window = text[-_HIST_SENT_WIN:]
+    ends = [m.end() for m in re.finditer(r"[。！？.!?]", window)]
+    if len(ends) >= 2:
+        return window[ends[-2]:].strip()
+    if len(ends) == 1:
+        return window[ends[0]:].strip()
+    return window[-keep_tail:].strip()
+
+
 def _postprocess_response(resp: "LLMResponse") -> "LLMResponse":
     """响应规范化（所有构造点的统一出口）：
     1. DSML 兜底：标准 tool_calls 为空时，尝试从 content 里解析 DSML 工具调用文本。
@@ -211,6 +284,8 @@ def _postprocess_response(resp: "LLMResponse") -> "LLMResponse":
         _LOG.info("tool_calls 与 content 同现：content 归并至 reasoning（%d 字）", len(resp.content))
         resp.reasoning = (_reasoning + "\n" + resp.content).strip() if _reasoning else resp.content
         resp.content = ""
+    if resp.reasoning:
+        resp.reasoning = _condense_reasoning(resp.reasoning)
     return resp
 
 
@@ -578,6 +653,10 @@ class LLMClient:
         self.reasoning_completer: Optional[str] = (_rc or None)  # 思考模型只回 reasoning 无 content 时，用此非思考模型据 reasoning 补正文（None=关；默认=completer 场景→旧 utility_model）
         self.call_recorder = None   # Agent 注入：每次 LLM 调用追加一条到 llm_calls.jsonl（可观测性，供 /stats）
         self.on_switch = None       # Agent 注入：switch_model 尾部统一触发（用户切换/回退/冷却三路径）——档位建档 adopt-or-recalc 决策入口（meta.json 瘦身拆分 2026-11）
+        # 显式缓存 key provider（Agent 注入：session.get_prompt_cache_key(provider, template)）——
+        # 首次使用 explicit 模型时由 Session 生成并持久化稳定 key；未注入（utility/子 Agent 等
+        # 无 session 上下文）时退化为无 key 请求（explicit 模式无断点也不缓存，不影响正确性）。
+        self.prompt_cache_key_provider = None
         # 初始建链：_user_model（构造时的 model_name）提前 + base 其余。此前只在 switch_model(_user_initiated)
         # 时才 _rebuild_chain——新建实例（utility 通道 / llm_call 的 model 参数缓存 / 子 Agent llm）链恒为空，
         # 限流耗尽 token 后走"无回退链"直接抛（钩子工作流里 429 冒泡的根因）。
@@ -652,6 +731,20 @@ class LLMClient:
         # （反正不吃缓存，换了无损失）；GLM/bigmodel 等 prompt cache 按 api_token 隔离的 provider 配
         # "token_rotate": false 保持 sticky（每次成功不换 token，缓存不被自己交错驱逐；限流轮换仍生效）。
         self.token_rotate = profile.get("token_rotate", True)
+        # 显式提示词缓存（OpenAI GPT-5.6+ 特性，2026-12-06 用户提案）：
+        # prompt_cache_mode="explicit" 时，① 请求层带 prompt_cache_options={mode:explicit} +
+        # 稳定 prompt_cache_key；② Session 投影在稳定段边界把 content 转内容块并打
+        # prompt_cache_breakpoint。两者配合才生效——只发开关不打卡，explicit 模式下不会缓存。
+        # 非 explicit 模型两处都不介入（老 provider 带这些参数会 400 invalid_request_error）。
+        _pcm = profile.get("prompt_cache_mode")
+        self.prompt_cache_mode = str(_pcm).strip().lower() if _pcm is not None else ""
+        # 只打标记模式（2026-12-06·basalt/Strata 用）：在投影内容块上标 prompt_cache_breakpoint，
+        # 但【不发】prompt_cache_options（Strata 当前忽略该参数，其 PR 支持后按标记识别语义边界）。
+        # 与 prompt_cache_mode=explicit 并存：显式缓存走全套（发 options + 打标记），
+        # prompt_cache_breakpoints=true 走半套（只打标记，给还没支持 options 的 provider 铺路）。
+        self.prompt_cache_breakpoints = bool(profile.get("prompt_cache_breakpoints", False))
+        # 卡片可显式指定 key 模板（支持 {model}/{session} 占位）；未配则由框架首次使用时生成并持久化。
+        self.prompt_cache_key_template = str(profile.get("prompt_cache_key") or "") or None
         # 按模型温度（profile.temperature）：不同 provider 对温度要求不同（如推荐 0.6 vs 1.0）。
         # None=未配置——回退实例默认（运行时全局 temperature）。优先级：请求 overrides > per-profile > 全局。
         self.profile_temperature = profile.get("temperature")
@@ -963,6 +1056,25 @@ class LLMClient:
         if timeout is not None:
             kwargs["timeout"] = timeout
         kwargs.update(overrides)
+        # 显式提示词缓存（仅 prompt_cache_mode=explicit 的模型；OpenAI GPT-5.6+）：
+        # prompt_cache_options 是 Responses API 顶层参数；Chat Completions 经 extra_body 透传。
+        # 无 key 时只发 mode（此时框架仍会在消息内容块上打断点——单独发 mode 也有效）。
+        if self.prompt_cache_mode == "explicit":
+            # Chat Completions 走 extra_body 透传（OpenAI SDK 对未知顶层参数会 TypeError）；
+            # 已有 extra_body（thinking 等）时合并，不覆盖。Response API 路径另在下方处理。
+            _eb = kwargs.get("extra_body")
+            if not isinstance(_eb, dict):
+                _eb = {}
+            _eb["prompt_cache_options"] = {"mode": "explicit"}
+            _key = ""
+            if self.prompt_cache_key_provider:
+                try:
+                    _key = self.prompt_cache_key_provider(self.model_name, self.prompt_cache_key_template)
+                except Exception as e:
+                    _LOG.warning("显式缓存 key 生成失败（降级无 key）：%s", e)
+            if _key:
+                _eb["prompt_cache_key"] = _key
+            kwargs["extra_body"] = _eb
         # —— 参数硬约束尾段（优先级：内置规则 fix > profile param_lock > 请求 override > 全局）——
         # 内置规则 fix（API 会 400 的硬约束——如 Kimi temperature 必须 1）/ omit（如智谱 flash
         # 不能发 enable_thinking）——base_url+model 匹配，用户无感知自动修正
@@ -1033,7 +1145,7 @@ class LLMClient:
             return ""
 
     def chat(self, messages, scene: str = None, turn: int = None, step: int = None,
-             _chain: list = None, **overrides) -> LLMResponse:
+             _chain: list = None, cancel_event=None, **overrides) -> LLMResponse:
         """普通（非流式）调用。空响应退避重试；多 token 轮流；耗完后沿回退链切换模型。
         scene：调用时机标注（react主循环/hook:before_turn/recap/debug/wrap_up/completer...），
         记入 llm_calls.jsonl 供 /stats 折线 tooltip 展示；不传则取 hook 线程上下文（_HOOK_SCENE，
@@ -1049,6 +1161,9 @@ class LLMClient:
         # 空 list = 显式无回退）；None（默认）= 不覆盖，走实例链（钩子/工作流/utility 等非 react 调用）。
         _chain_tok = _CHAIN_OVERRIDE.set([str(m).strip() for m in (_chain or []) if str(m).strip()]) \
             if _chain is not None else None
+        # cancel_event：立刻响应模式的中断令牌。非 None 时 _chat_inner 会切流式并在 chunk 间检查；
+        # 置位抛 LLMCancelled（BaseException 子类，穿透回退链的 except Exception）。
+        _cancel_tok = _CANCEL_CTX.set(cancel_event) if cancel_event is not None else None
         try:
             return self._chat_with_fallback(messages, **overrides)
         finally:
@@ -1057,6 +1172,8 @@ class LLMClient:
                 _TURNSTEP_CTX.reset(_ts_tok)
             if _chain_tok is not None:
                 _CHAIN_OVERRIDE.reset(_chain_tok)
+            if _cancel_tok is not None:
+                _CANCEL_CTX.reset(_cancel_tok)
 
     def _chat_with_fallback(self, messages, **overrides) -> LLMResponse:
         """chat 的回退循环主体（token 轮换 → 模型回退链）。被 chat() 包住注入 scene/_chain 上下文。
@@ -1360,8 +1477,119 @@ class LLMClient:
         except Exception:
             pass
 
+    def _chat_inner_cancellable(self, messages, cancel_event, **overrides) -> LLMResponse:
+        """可取消的单模型调用（仅 interrupt_mode=immediate 的 react 主调用走此路）。
+        与 _chat_inner 同职责（空响应重试 / 截断重试 / 记账），区别：
+          ① stream=True 逐 chunk 聚合，chunk 间检查 cancel_event；
+          ② 置位立即抛 LLMCancelled（BaseException），穿透回退链不被换模型重试吞掉；
+          ③ 仅一次模型、无内部换模型——回退链仍由外层 _chat_with_fallback 管（取消不发生回退）。
+        取消时的部分输出随 LLMCancelled.partial 带出，供 UI 展示"已取消"提示。"""
+        self._ensure_config()
+        cur_max_tokens = overrides.get("max_tokens", self.max_tokens)
+        content_parts, reasoning_parts, tool_call_fragments = [], [], {}
+        last_usage = None
+        for attempt in range(self.max_retries):
+            if cancel_event.is_set():
+                raise LLMCancelled("".join(reasoning_parts) + "".join(content_parts))
+            _t0 = time.time()
+            kw = dict(overrides)
+            if cur_max_tokens is not None:
+                kw["max_tokens"] = cur_max_tokens
+            try:
+                stream = self._client.chat.completions.create(
+                    **self._build_kwargs(messages, stream=True, **kw))
+            except Exception as e:
+                self._record_call(messages=messages, attempt=attempt + 1, max_tokens=cur_max_tokens,
+                                  finish_reason=None, usage=None, elapsed=time.time() - _t0,
+                                  outcome="error", error=f"{type(e).__name__}: {str(e)[:200]}")
+                raise
+            content_parts, reasoning_parts, tool_call_fragments = [], [], {}
+            usage = None
+            finish_reason = None
+            try:
+                for chunk in stream:
+                    # 取消检查点：每个 chunk 都看，插话最快一个 token 间隔内生效
+                    if cancel_event.is_set():
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                        raise LLMCancelled("".join(reasoning_parts) + "".join(content_parts))
+                    if chunk.usage:
+                        usage = chunk.usage.model_dump()
+                    if not chunk.choices:
+                        continue
+                    ch0 = chunk.choices[0]
+                    if ch0.finish_reason:
+                        finish_reason = ch0.finish_reason
+                    delta = ch0.delta.model_dump()
+                    if delta.get("reasoning_content"):
+                        reasoning_parts.append(delta["reasoning_content"])
+                    if delta.get("content"):
+                        content_parts.append(delta["content"])
+                    for tc in (delta.get("tool_calls") or []):   # arguments 分块到达，按 index 累积
+                        idx = tc.get("index", 0)
+                        frag = tool_call_fragments.setdefault(idx, {"id": None, "name": "", "arguments": ""})
+                        if tc.get("id"):
+                            frag["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            frag["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            frag["arguments"] += fn["arguments"]
+            finally:
+                # 正常读完/异常/取消都关流，防 SDK 连接泄漏（取消路径 stream.close 上方已调，重复关无害）
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            last_usage = usage
+            _elapsed = time.time() - _t0
+            if content_parts or reasoning_parts or tool_call_fragments:
+                tool_calls = []
+                for idx in sorted(tool_call_fragments):
+                    f = tool_call_fragments[idx]
+                    try:
+                        args = json.loads(f["arguments"]) if f["arguments"] else {}
+                    except json.JSONDecodeError:
+                        args = {"_raw_arguments": f["arguments"]}
+                    tool_calls.append({"id": f["id"], "name": f["name"], "arguments": args})
+                if finish_reason == "length":
+                    bumped = _bump_max_tokens(cur_max_tokens)
+                    self._record_call(messages=messages, attempt=attempt + 1, max_tokens=cur_max_tokens,
+                                      finish_reason="length", usage=usage, elapsed=_elapsed,
+                                      outcome="truncated", resp_model=self.model_name)
+                    _LOG.warning("⚠️ 流式响应被 max_tokens 截断(%s→%s)，重试 %d/%d",
+                                 cur_max_tokens, bumped, attempt + 1, self.max_retries)
+                    cur_max_tokens = bumped
+                    if cancel_event.wait(self._backoff(attempt)):   # 退避期间也能被插话打断
+                        raise LLMCancelled("".join(reasoning_parts) + "".join(content_parts))
+                    continue
+                self._record_call(messages=messages, attempt=attempt + 1, max_tokens=cur_max_tokens,
+                                  finish_reason=finish_reason, usage=usage, elapsed=_elapsed,
+                                  outcome="success", content="".join(content_parts),
+                                  reasoning="".join(reasoning_parts), tool_calls=len(tool_calls),
+                                  resp_model=self.model_name)
+                return _postprocess_response(LLMResponse(
+                    content="".join(content_parts), reasoning="".join(reasoning_parts),
+                    tool_calls=tool_calls, usage=usage, finish_reason=finish_reason,
+                ))
+            self._record_call(messages=messages, attempt=attempt + 1, max_tokens=cur_max_tokens,
+                              finish_reason=None, usage=usage, elapsed=_elapsed, outcome="empty",
+                              resp_model=self.model_name)
+            _LOG.warning("流式空响应 重试 %d/%d 退避%.0fs", attempt + 1, self.max_retries,
+                         self._backoff(attempt))
+            if cancel_event.wait(self._backoff(attempt)):
+                raise LLMCancelled("")
+        raise RuntimeError(f"连续 {self.max_retries} 次流式调用返回空。最后 usage={last_usage}")
+
     def _chat_inner(self, messages, **overrides) -> LLMResponse:
-        """单模型调用 + 重试（空响应 / max_tokens 截断）。被 chat() 的回退循环包裹。"""
+        """单模型调用 + 重试（空响应 / max_tokens 截断）。被 chat() 的回退循环包裹。
+        cancel_event 非 None（立刻响应模式）时改走可取消流式路径——boundary 模式
+        完全走下面的原逻辑，零行为变化。"""
+        _cancel = _CANCEL_CTX.get()
+        if _cancel is not None:
+            return self._chat_inner_cancellable(messages, _cancel, **overrides)
         self._ensure_config()
         last_info = None
         # 本轮可动态上调的 max_tokens（截断时加倍重试）；overrides 显式传的优先于 profile 默认

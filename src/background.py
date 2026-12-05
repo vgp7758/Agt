@@ -936,7 +936,10 @@ class Scheduler:
                         if sch.mode == "skip" and busy:
                             continue   # busy 时放弃本次注入
                         if sch.mode == "immediate" and busy:
-                            # 打断当前轮：塞插话队列（步边界注入，与用户插话同款——autonomous 原语义）
+                            # 打断当前轮：塞插话队列（步边界注入，autonomous 原语义）。
+                            # 注意：这里刻意【不置】_interrupt_event——immediate 是"到点任务在下一步
+                            # 边界插话"，不是用户手动插话的立刻打断（后者走 agent.queue_user_message，
+                            # 由 interrupt_mode=immediate 决定是否置位）。两者语义不同，勿合并。
                             pm = getattr(self._agent, "pending_messages", None)
                             if pm is not None:
                                 pm.append(text)

@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Optional, Callable
 
 import config
-from llm_client import LLMClient
+from llm_client import LLMClient, condense_to_last_sentence
 from toollog import ToolLog, DETAIL_BASE, DETAIL_FLOOR
 from llm_call_log import LLMCallLog
 from mdrender import render_cli   # /recall 回显 answer 时渲染表格/代码块（独立模块，避免循环依赖）
@@ -977,6 +977,57 @@ class Session:
         （sanitize 复用 _sanitize_session_name 同款正则；文件内 provider 字段二次校验防撞名）。"""
         return Path(self.session_dir) / f"tier_{self._sanitize_session_name(provider or '')}.json"
 
+    # —— 显式提示词缓存的稳定 key（2026-12-06 用户提案）——
+    # OpenAI GPT-5.6+ 的 prompt_cache_key 必须跨请求稳定才能命中缓存；首次使用某 explicit
+    # 模型时生成一次、落盘 prompt_cache_keys.json，后续读档复用（跨重启稳定）。按 provider
+    # 名隔离——同一会话里 A/B 两个模型的 key 不同，避免串缓存。
+    def get_prompt_cache_key(self, provider: str, template: str = None) -> str:
+        """返回该 provider 的稳定 cache key；卡片显式 template 优先，否则首次生成并持久化。
+        session_dir 未就绪时退化为进程内缓存（自洽但不跨重启）；失败静默降级。
+        template 占位符：{model}=provider 名、{session}=会话 id、{ts}=首次生成时间戳。"""
+        provider = str(provider or "")
+        if not provider:
+            return ""
+        sdir = getattr(self, "session_dir", None)
+        if not hasattr(self, "_prompt_cache_keys"):
+            self._prompt_cache_keys = {}
+        cache = self._prompt_cache_keys
+        if provider in cache:
+            return cache[provider]
+        # 读盘（原子写的完整文件）
+        data = {}
+        path = Path(sdir) / "prompt_cache_keys.json" if sdir is not None else None
+        if path is not None and path.exists():
+            try:
+                _d = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(_d, dict):
+                    data = _d
+            except Exception:
+                pass
+        key = str(data.get(provider) or "")
+        if not key:
+            if template:
+                sid = self.name or (sdir.name if sdir is not None else "anon")
+                try:
+                    key = template.format(model=provider, session=sid, ts=int(time.time()))
+                except Exception:
+                    key = template
+            else:
+                # 无模板：模型名 + 会话 id + uuid 随机段（一次生成后永久复用）
+                import uuid
+                sid = self.name or (sdir.name if sdir is not None else "anon")
+                key = f"{provider}:{sid}:{uuid.uuid4().hex[:16]}"
+            data[provider] = key
+            if path is not None:
+                try:
+                    self._sidecar_write(path, data)
+                except Exception:
+                    pass
+            _LOG.info("显式缓存：首次为 %s 生成稳定 prompt_cache_key=%s（落盘 %s）",
+                      provider, key, path if path is not None else "内存")
+        cache[provider] = key
+        return key
+
     def _save_tier_shape(self, provider: Optional[str] = None, profile_fp: Optional[str] = None) -> bool:
         """当前档位形态快照 → provider 建档（tier_<provider>.json，可多 provider 并存）。
         自带 provider/指纹/轮数快照——adopt 时校验保真（指纹变了=卡片窗口/vision 位变过，
@@ -1485,6 +1536,23 @@ class Session:
             return self._history_tiered_msgs(prefix_msgs or [])
         return self._history_window_msgs()
 
+    def _hist_reasoning(self, text: str, rcap: int = None) -> str:
+        """历史轮（非当前轮）reasoning 瘦身（用户裁定 2026-12-06）：历史轮成果已沉淀为 answer 与
+        工具调用，reasoning 膨胀快、对当前轮 CoT 价值有限——开关 condense_history_reasoning
+        （settings.json，默认开）→ 只保留最后一句；关 → 旧行为（rcap 截断：档2+ 带"完整可 recall"标注）。
+        当前轮 reasoning 恒全量（CoT 价值最高）——本方法只用于历史轮投影点。
+        存档（events.jsonl）不受影响，完整 reasoning 仍可 recall_turn 找回。"""
+        if not text:
+            return text
+        try:
+            if config.load_condense_history_reasoning():
+                return condense_to_last_sentence(text)
+        except Exception:
+            pass
+        if rcap and len(text) > rcap:
+            return text[:rcap] + f"…(+{len(text) - rcap}字，完整可 recall)"
+        return text
+
     def _history_window_msgs(self) -> list[dict]:
         """滑动窗口+摘要：窗口外各轮 summary 拼成一条 system 摘要 + 近窗口逐 step 还原。
         需要早期轮细节时模型可用 recall_turn 按需召回完整原文。
@@ -1503,7 +1571,7 @@ class Session:
             if t.answer:
                 a_msg = {"role": "assistant", "content": t.answer}
                 if t.answer_reasoning:
-                    a_msg["reasoning_content"] = t.answer_reasoning
+                    a_msg["reasoning_content"] = self._hist_reasoning(t.answer_reasoning)
                 out.append(a_msg)
         if marks is not None and recent:
             marks.append((f"近窗口历史({len(recent)}轮)", _rw_start, ""))
@@ -1518,7 +1586,7 @@ class Session:
             if t.answer:
                 a_msg = {"role": "assistant", "content": t.answer}
                 if t.answer_reasoning:
-                    a_msg["reasoning_content"] = t.answer_reasoning
+                    a_msg["reasoning_content"] = self._hist_reasoning(t.answer_reasoning)
                 out.append(a_msg)
         return out
 
@@ -2242,6 +2310,7 @@ class Session:
                 except Exception as e:
                     _LOG.warning("施工摘要注入失败（跳过）：%s", e)
             self._apply_system_ledger(msgs)   # 三态后处理（必须在 answer_style 之后——比较口径含提示文本）
+            self._apply_explicit_cache_breakpoints(msgs)   # 显式缓存：稳定段末尾打断点（仅 explicit 模型）
             if self._tools_schema_chars:
                 sections.append({"name": "tools schema(请求级·计一次)", "msgs": 0,
                                  "chars": self._tools_schema_chars,
@@ -2523,6 +2592,11 @@ class Session:
         import bisect as _bisect
         n = len(self.turns)
         _fold_deep = config.load_fold_deep_tools()
+        _cond_r = config.load_condense_history_reasoning()   # 瘦身开关：估算口径与实际渲染一致（否则 reasoning 高估 → 升档/折叠偏早）
+
+        def _rz(s) -> int:   # reasoning 估算长度（开关开 → 按末句口径）
+            s = s or ""
+            return len(condense_to_last_sentence(s)) if (s and _cond_r) else len(s)
 
         def _cap_at(lv: int) -> int:
             return max(self.detail_base >> max(0, lv - 1), DETAIL_FLOOR)
@@ -2531,14 +2605,14 @@ class Session:
         _w_tier = [0] * (n + 1)   # 轮 i 在阶梯档（raw / 折深按 bs 档位）的体量
         for i in range(n):
             _t = self.turns[i]
-            _bn = len(_t.user_message or "") + len(_t.answer or "") + len(_t.answer_reasoning or "")
+            _bn = len(_t.user_message or "") + len(_t.answer or "") + _rz(_t.answer_reasoning)
             _w_sum[i + 1] = _w_sum[i] + _bn + 60          # 摘要块包装
             _lv = (_bisect.bisect_right(bs, i) + 1) if bs else 1
             _cap = _cap_at(_lv)
             _deep = _fold_deep and _lv > self.max_level
             _tn = _bn
             for _st in _t.steps:
-                _tn += len(_st.reasoning or "")
+                _tn += _rz(_st.reasoning)
                 for _tc in _st.tool_calls:
                     if _deep:
                         _tn += 24                          # 折成一行标注
@@ -2890,6 +2964,7 @@ class Session:
                     msgs.extend(own)
                     _sec(f"当前轮user(第{len(self.turns)+1}轮)", own)
                     user_end_idx = len(msgs)   # reasoning 注入边界：此后出现的 assistant 才是注入候选
+                    self._cache_user_end_idx = user_end_idx   # 显式缓存断点：history 段末尾边界（出口后处理用）
                 elif name == "steps":
                     own = self._seg_msgs_steps()
                     msgs.extend(own)
@@ -3099,6 +3174,62 @@ class Session:
             _sec("gen_images(生成图自动可视)", [{"role": "user", "content": f"[{len(self._gen_images_pending)} 张生成图]"}],
                  "伪造read_file对·瞬态不落档", msgs_n=0)
 
+    def _apply_explicit_cache_breakpoints(self, msgs: list) -> None:
+        """显式提示词缓存（OpenAI GPT-5.6+，2026-12-06 用户提案）：在【稳定段】末尾的
+        消息上打 prompt_cache_breakpoint，使该处及之前的内容成为可复用前缀。
+
+        选点纪律（用户裁定「按稳定段边界自动打」）：
+          · 断点1 = 第一条 system 消息末尾（人设+rules+system ledger；byte-stable/append 前缀）；
+          · 断点2 = 当前轮 user 之前的最后一条消息末尾（= 折叠历史段尾部；档位 append-only
+            时前缀稳定，每轮只在尾部增量——缓存吃得住）；
+          · 跳过当前轮 user / steps / tail / recent_file（每轮必变，打了也不会命中，白烧写入费）。
+        仅在 llm.prompt_cache_mode=="explicit" 或 llm.prompt_cache_breakpoints==True 时介入；
+        content 为 str 的转成单 text 内容块数组
+        （OpenAI 显式断点必须挂在内容块上，不是 message 上）；已是 list 的直接在末块加标记；
+        幂等：已有断点标记的消息跳过（防重复装配叠加）。最多 2 个断点（≤ 官方 4 个上限）。
+        """
+        llm = getattr(self, "llm", None)
+        if not llm or not msgs:
+            return
+        # 两种触发：① 完整显式缓存（OpenAI 官方 GPT-5.6+）；② 只打标记（basalt/Strata 等
+        # 待支持 provider——标记发过去当前被忽略，PR 落地后按语义边界识别，渐进增强零破坏）。
+        _explicit = getattr(llm, "prompt_cache_mode", "") == "explicit"
+        _mark_only = bool(getattr(llm, "prompt_cache_breakpoints", False))
+        if not (_explicit or _mark_only):
+            return
+        _BP = {"mode": "explicit"}
+        # 候选消息索引：① 第一条 system ② history 段末尾（user_end_idx-1）
+        candidates = []
+        for i, m in enumerate(msgs):
+            if isinstance(m, dict) and m.get("role") == "system":
+                candidates.append(i)
+                break
+        uend = getattr(self, "_cache_user_end_idx", -1)
+        if uend > 0:
+            j = min(uend, len(msgs)) - 1   # 当前轮 user 之前的最后一条
+            if j >= 0 and j not in candidates:
+                candidates.append(j)
+        for idx in candidates:
+            m = msgs[idx]
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if not c:
+                continue
+            if isinstance(c, list) and c and isinstance(c[-1], dict) and c[-1].get("prompt_cache_breakpoint"):
+                continue   # 幂等
+            m2 = dict(m)
+            if isinstance(c, str):
+                m2["content"] = [{"type": "text", "text": c, "prompt_cache_breakpoint": dict(_BP)}]
+            elif isinstance(c, list) and c and isinstance(c[-1], dict):
+                new_last = dict(c[-1])
+                new_last["prompt_cache_breakpoint"] = dict(_BP)
+                m2["content"] = list(c[:-1]) + [new_last]
+            else:
+                continue
+            msgs[idx] = m2
+            _LOG.info("显式缓存断点：消息#%d（%s）已标记 prompt_cache_breakpoint", idx, m.get("role"))
+
     # ========== 分档上下文投影（max_effective_context_window 启用）==========
     def _collect_ambient(self, blocks: list, provider, *args):
         """收集一个背景 provider 的返回（不包标签），追加到 blocks 列表。用于 tail 合并。"""
@@ -3139,7 +3270,8 @@ class Session:
         不如结论原文 + 可 recall 的完整存档）。"""
         level = self._tier_level(turn_idx)
         fold = config.load_fold_deep_tools() and self._raw_tier_level(turn_idx) > self.max_level
-        key = (level, fold, self.detail_base, self.detail_step)   # 含衰减参数：切 provider（detail_step 变）缓存失效重渲染
+        _cond_r = config.load_condense_history_reasoning()
+        key = (level, fold, self.detail_base, self.detail_step, _cond_r)   # 含衰减参数+瘦身开关：变化时缓存失效重渲染
         cached = self._frozen_renders.get(turn_idx)
         if cached and cached[0] == key:
             return cached[1]
@@ -3165,10 +3297,7 @@ class Session:
             if turn.answer:
                 a_msg = {"role": "assistant", "content": turn.answer}
                 if turn.answer_reasoning:
-                    _ar = turn.answer_reasoning
-                    if rcap and len(_ar) > rcap:
-                        _ar = _ar[:rcap] + f"…(+{len(turn.answer_reasoning) - rcap}字，完整可 recall)"
-                    a_msg["reasoning_content"] = _ar
+                    a_msg["reasoning_content"] = self._hist_reasoning(turn.answer_reasoning, rcap=rcap)
                 msgs.append(a_msg)
         self._frozen_renders[turn_idx] = (key, msgs)
         return msgs
@@ -3424,9 +3553,7 @@ class Session:
                 a = {"role": "assistant", "content": turn.answer}
                 ar = (turn.answer_reasoning or "")
                 if ar:
-                    if rcap and len(ar) > rcap:
-                        ar = ar[:rcap] + f"…(+{len(turn.answer_reasoning) - rcap}字，完整可 recall)"
-                    a["reasoning_content"] = ar
+                    a["reasoning_content"] = self._hist_reasoning(ar, rcap=rcap)
                 msgs.append(a)
         return sum(self._count_chars([m]) for m in msgs)
 
@@ -4394,10 +4521,11 @@ class Session:
                 })
             a_msg = {"role": "assistant", "content": None, "tool_calls": a_tool_calls}
             if step.reasoning:
-                _r = step.reasoning
-                if rcap and len(_r) > rcap:   # 档2+ 的 reasoning 按档位压缩（用户提案 2026-10-13：
-                    _r = _r[:rcap] + f"…(+{len(step.reasoning) - rcap}字，完整可 recall)"  # 只压工具压不动）
-                a_msg["reasoning_content"] = _r   # 档1（rcap=None）原样；档2+ 按 rcap 截断
+                if _is_cur:
+                    a_msg["reasoning_content"] = step.reasoning   # 当前轮原样（CoT 价值最高，用户裁定 2026-12-06）
+                else:
+                    # 历史轮：瘦身开关（默认开=只留末句）/ 关时按档位 rcap 截断（档2+）
+                    a_msg["reasoning_content"] = self._hist_reasoning(step.reasoning, rcap=rcap)
             msgs.append(a_msg)
             for i, tc in enumerate(live_tcs):
                 _n, _a, result = self.toollog.view(tc.call_id)

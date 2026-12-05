@@ -87,6 +87,88 @@ _bg_notify_cb = None   # 后台任务完成回调（chat.py 装配时注入 agen
 _agents_changed_cb = None   # 子 Agent 声明变化回调（multiagent 装配时注入 _inject_agent_enums）：
                             # write_file 落 .agent/agents/ 下 yml/md 后触发——name enum/下拉即时刷新
 
+# 当前正在【前台】执行的子进程（Popen → 返回/转后台之间）——停止本轮时要连带终止。
+# 结构：owner(Agent 实例|None) -> set(Popen)。与 _bg_tasks（已转后台）互补：
+# 前者是"工具还没返回"的窗口，后者是"工具已返回但进程还在跑"。两者都按 owner 归类，
+# 停止/没收时只清发起者名下的，不误伤其它 Agent 的任务。
+_active_procs: dict = {}
+_active_procs_lock = threading.Lock()
+
+
+def _graceful_kill(proc, grace: float = 3.0) -> bool:
+    """终止单个 Popen：先 terminate，grace 秒不退再 kill（用户裁定：先 terminate 再 kill，
+    与 stop_service 同款）。返回是否已确认进程退出。异常吞掉——停止路径不能因单个进程报错中断。
+    Windows 上 shell=True 的孙进程（cmd→powershell→安装器）terminate 只杀 shell 壳，
+    故 kill 阶段用 taskkill /T /F 杀整棵树；POSIX 直接 proc.kill()。"""
+    if proc is None:
+        return False
+    try:
+        if proc.poll() is not None:
+            return True   # 本就退出了
+    except Exception:
+        return False
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=grace)
+        return True
+    except Exception:
+        pass
+    # 优雅退出超时 → 强杀
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=5,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=1)
+        return True
+    except Exception:
+        return False
+
+
+def stop_agent_processes(agent) -> list:
+    """用户停止本轮时调用：终止该 Agent 名下【所有】仍在跑的 run_python/run_shell 子进程，
+    含正在前台执行的（_active_procs）与已超时转后台的（_bg_tasks）。
+    返回被终止的标识清单（'pid:<pid>' / bg_id），供 UI 提示。
+    注意：_bg_tasks 条目不删除、只标 finished/returncode/stopped——看板保留复盘痕迹，
+    完成回调照常推送（rc 为平台相关的负值，如 POSIX 的 -15；stopped=True 供 UI 显示"已停止"）。"""
+    killed = []
+    # ① 前台正在执行（工具还没返回）
+    with _active_procs_lock:
+        procs = list(_active_procs.get(agent, ()))
+        _active_procs.pop(agent, None)
+    for proc in procs:
+        try:
+            if proc.poll() is None and _graceful_kill(proc):
+                killed.append(f"pid:{proc.pid}")
+        except Exception:
+            pass
+    # ② 已转后台
+    for bg_id, task in list(_bg_tasks.items()):
+        if task.get("owner") is not agent or task.get("finished"):
+            continue
+        proc = task.get("proc")
+        try:
+            if proc is not None and proc.poll() is None and _graceful_kill(proc):
+                killed.append(bg_id)
+                task["finished"] = True
+                task["returncode"] = proc.returncode
+                task["finished_at"] = time.time()
+                task["stopped"] = True
+        except Exception:
+            pass
+    return killed
+
 
 def set_bg_notify(cb):
     """注册后台任务完成回调 cb(bg_id, name, returncode, owner=None)。cb 抛异常仅记日志，不影响读线程。
@@ -317,6 +399,63 @@ def _decode_stream(b: bytes) -> str:
             return b.decode("utf-8", errors="replace")
 
 
+def _to_background(proc, name, line_q, output_lines, stream_buf, start, tmo, origin, owner,
+                   reason="超时") -> str:
+    """把一个仍在跑的前台子进程转为后台任务：daemon 线程继续读输出，完成后推通知。
+    超时与「插话立刻响应」共用此路径——两者都不杀进程（区别于 _stop_flag/kill_bg_task）。
+    reason 只影响返回文案（给模型看），不改变行为。"""
+    # flush 最后的流式输出
+    if stream_buf and _tool_emit:
+        _tool_emit({"type": "tool_stream", "name": name, "text": "".join(stream_buf)})
+        stream_buf = []
+    bg_id = f"bg_{int(time.time()*1000)}"
+    _bg_tasks[bg_id] = {
+        "name": name, "proc": proc, "output": output_lines[:],
+        "started_at": start, "finished": False, "returncode": None,
+        "origin": (origin or "")[:4000],   # 看板 hover tooltip 用，截断防膨胀
+        "owner": owner,
+    }
+
+    def _bg_reader(_bg_id=bg_id, _line_q=line_q, _task=_bg_tasks[bg_id]):
+        while True:
+            try:
+                ln = _line_q.get(timeout=1.0)
+            except queue.Empty:
+                if _task["proc"].poll() is not None:
+                    break
+                continue
+            if ln is None:
+                break
+            _task["output"].append(ln)
+        _task["proc"].wait()
+        _task["returncode"] = _task["proc"].returncode
+        _task["finished"] = True
+        _task["finished_at"] = time.time()
+        if _tool_emit:
+            _tool_emit({"type": "tool_stream", "name": name,
+                        "text": f"\n[后台任务 {_bg_id} 已完成，返回码={_task['returncode']}，已推送通知]"})
+        # 完成通知：一次性任务跑完即报，wake=True 走 inbox——忙时排队到边界注入、闲时立即唤醒。
+        if _bg_notify_cb is not None:
+            try:
+                _bg_notify_cb(_bg_id, name, _task["returncode"], _task.get("owner"))
+            except Exception:
+                try:
+                    import logging; logging.getLogger("agt.real_tools").warning("bg 完成回调失败")
+                except Exception:
+                    pass
+
+    threading.Thread(target=_bg_reader, daemon=True).start()
+    with _active_procs_lock:
+        _active_procs.get(owner, set()).discard(proc)   # 转由 _bg_tasks 接管
+    if reason == "插话打断":
+        return (f"[用户插话，{name} 已转后台继续运行（任务ID: {bg_id}）。\n"
+                f"进程未被终止，完成时会自动推送通知。请用 check_bg_task(\"{bg_id}\") 在合适时查结果。"
+                f"请先处理用户刚插入的消息（已在上下文里），不要假装这个任务已完成。]")
+    return (f"[执行超过 {tmo}s，已转后台运行（任务ID: {bg_id}）。\n"
+            f"进程继续运行，不阻塞当前工作；完成时会自动推送通知唤醒你（无需轮询）。"
+            f"中途可用 check_bg_task(\"{bg_id}\") 查进度。已捕获 {len(output_lines)} 行输出。]")
+
+
 def _run_subprocess_streaming(args, name, shell=False, env=None, origin=""):
     """运行子进程，实时流式输出 + 30 秒心跳进度。reader 线程兼容 Windows。
     通过 _tool_emit 回调推送 tool_stream / tool_progress 事件。
@@ -331,6 +470,11 @@ def _run_subprocess_streaming(args, name, shell=False, env=None, origin=""):
         creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
     )
     start = time.time()
+
+    # 登记前台进程（停止本轮时要连带终止）——转后台/正常返回时注销，避免表泄漏。
+    _owner = get_bg_owner()
+    with _active_procs_lock:
+        _active_procs.setdefault(_owner, set()).add(proc)
 
     # reader 线程：逐行读 stdout（bytes → 自适应解码）→ queue。
     # 编码探测（vm-qianniu 乱码实锤 2026-09-29）：Windows cmd/bat 控制台输出 GBK（cp936），
@@ -393,6 +537,18 @@ def _run_subprocess_streaming(args, name, shell=False, env=None, origin=""):
         now = time.time()
         elapsed = now - start
 
+        # 用户停止本轮 / 子 Agent 被没收 → 立即终止子进程并提前返回，不等超时/EOF。
+        # 0.5s 轮询粒度保证停止请求最多半秒生效（此前要等工具超时或进程自然结束）。
+        # owner 为 None（工作流直调）无停止标志，跳过。
+        _owner_agent = _owner
+        if _owner_agent is not None and (
+                getattr(_owner_agent, "_stop_flag", False) or getattr(_owner_agent, "_revoked", False)):
+            _why = "用户停止本轮" if getattr(_owner_agent, "_stop_flag", False) else "工具被主 Agent 没收"
+            _graceful_kill(proc)
+            with _active_procs_lock:
+                _active_procs.get(_owner, set()).discard(proc)
+            return f"[已停止] {_why}，{name} 子进程已终止（已跑 {elapsed:.1f}s）。"
+
         # 流式输出（每 ~1 秒 flush 一次，避免事件风暴）
         if stream_buf and now - last_flush >= 1.0:
             if _tool_emit:
@@ -410,59 +566,19 @@ def _run_subprocess_streaming(args, name, shell=False, env=None, origin=""):
                             "preview": preview})
             last_hb = now
 
-        # 超时 → 转后台（不杀进程，daemon 线程继续读输出）
-        if elapsed > tmo:
-            # flush 最后的流式输出
-            if stream_buf and _tool_emit:
-                _tool_emit({"type": "tool_stream", "name": name, "text": "".join(stream_buf)})
-                stream_buf = []
-            # 注册后台任务，daemon 线程继续读输出
-            bg_id = f"bg_{int(time.time()*1000)}"
-            _bg_tasks[bg_id] = {
-                "name": name, "proc": proc, "output": output_lines[:],
-                "started_at": start, "finished": False, "returncode": None,
-                # 原始工具参数存档（后台看板 hover tooltip 用——bg_id 看不出任务是啥，
-                # 用户实锤 2026-11-12；截断 4000 字符防膨胀）
-                "origin": (origin or "")[:4000],
-                # 发起者（用户裁定 2026-10-15）：完成回执按 owner 路由（谁起的谁收）。
-                # 取值走线程局部——此处仍在执行工具的那个线程里（daemon 读线程只消费这个引用）。
-                "owner": get_bg_owner(),
-            }
-            def _bg_reader(_bg_id=bg_id, _line_q=line_q, _task=_bg_tasks[bg_id]):
-                while True:
-                    try:
-                        ln = _line_q.get(timeout=1.0)
-                    except queue.Empty:
-                        if _task["proc"].poll() is not None:
-                            break
-                        continue
-                    if ln is None:
-                        break
-                    _task["output"].append(ln)
-                _task["proc"].wait()
-                _task["returncode"] = _task["proc"].returncode
-                _task["finished"] = True
-                _task["finished_at"] = time.time()   # 看板显示总时长用（elapsed=finished_at-started_at）
-                if _tool_emit:
-                    _tool_emit({"type": "tool_stream", "name": name,
-                                "text": f"\n[后台任务 {_bg_id} 已完成，返回码={_task['returncode']}，已推送通知]"})
-                # 完成通知（用户提案 2026-08-30：同步转后台的任务结果通常是决策链一环，需要收到通知）。
-                # 转后台任务是一次性的（跑完即报，无套娃循环），wake=True 走 inbox——Agent 忙时自然排队
-                # 到下一步边界注入、闲时立即唤醒。cb 异常不炸读线程。
-                if _bg_notify_cb is not None:
-                    try:
-                        _bg_notify_cb(_bg_id, name, _task["returncode"], _task.get("owner"))
-                    except Exception as _e:
-                        try:
-                            import logging; logging.getLogger("agt.real_tools").warning("bg 完成回调失败: %s", _e)
-                        except Exception:
-                            pass
-            threading.Thread(target=_bg_reader, daemon=True).start()
-            return (f"[执行超过 {tmo}s，已转后台运行（任务ID: {bg_id}）。\n"
-                    f"进程继续运行，不阻塞当前工作；完成时会自动推送通知唤醒你（无需轮询）。中途可用 check_bg_task(\"{bg_id}\") 查进度。"
-                    f"已捕获 {len(output_lines)} 行输出。]")
+        # 超时 / 用户插话立刻打断（immediate 模式）→ 转后台（不杀进程，daemon 线程继续读输出）。
+        # 两者区别只在触发原因与文案：超时是"跑太久"，插话是"用户有话说、先让路"。
+        _interrupt_hit = bool(_owner_agent is not None
+                              and getattr(_owner_agent, "interrupt_mode", "boundary") == "immediate"
+                              and getattr(_owner_agent, "_interrupt_event", None) is not None
+                              and _owner_agent._interrupt_event.is_set())
+        if elapsed > tmo or _interrupt_hit:
+            return _to_background(proc, name, line_q, output_lines, stream_buf, start, tmo, origin,
+                                  _owner, reason="插话打断" if _interrupt_hit else "超时")
 
     proc.wait()
+    with _active_procs_lock:
+        _active_procs.get(_owner, set()).discard(proc)
     # 最终 flush
     if stream_buf and _tool_emit:
         _tool_emit({"type": "tool_stream", "name": name, "text": "".join(stream_buf)})

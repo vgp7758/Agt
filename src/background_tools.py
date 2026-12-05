@@ -77,7 +77,9 @@ def make_background_tools(agent) -> list:
         import time as _t
         rows = []
         for bid, t in _bg_tasks.items():
-            state = "运行中" if not t.get("finished") else f"已结束 rc={t.get('returncode')}"
+            state = ("运行中" if not t.get("finished") else
+                     f"已停止 rc={t.get('returncode')}" if t.get("stopped") else
+                     f"已结束 rc={t.get('returncode')}")
             rows.append(f"  {bid} [{t.get('name')}] {state}, 已跑 {int(_t.time()-t.get('started_at',0))}s")
         head = "" if base.endswith("\n") else "\n"
         return (f"{base}{head}后台任务 (run_python/run_shell 超时转后台, check_bg_task 查详情):\n"
@@ -95,18 +97,58 @@ def make_background_tools(agent) -> list:
         if not _bg_tasks:
             return "(无后台任务)"
         def _row(bid, t):
-            state = "运行中" if not t.get("finished") else f"已结束 rc={t.get('returncode')}"
+            state = ("运行中" if not t.get("finished") else
+                     f"已停止 rc={t.get('returncode')}" if t.get("stopped") else
+                     f"已结束 rc={t.get('returncode')}")
             return f"  {bid} [{t.get('name')}] {state}, 已跑 {int(_t.time()-t.get('started_at',0))}s"
         if not task_id:
             return f"后台任务 共 {len(_bg_tasks)} 个:\n" + "\n".join(_row(b, t) for b, t in _bg_tasks.items())
         t = _bg_tasks.get(task_id)
         if not t:
             return f"[错误] 后台任务 '{task_id}' 不存在。当前登记: {', '.join(_bg_tasks)}"
-        state = "运行中" if not t.get("finished") else f"已结束 rc={t.get('returncode')}"
+        state = ("运行中" if not t.get("finished") else
+                 f"已停止 rc={t.get('returncode')}" if t.get("stopped") else
+                 f"已结束 rc={t.get('returncode')}")
         out = "".join(t.get("output", []))
         return (f"[后台任务 {task_id}] [{t.get('name')}] {state}, "
                 f"已跑 {int(_t.time()-t.get('started_at',0))}s, 累计 {len(t.get('output', []))} 行输出\n"
                 f"尾部输出:\n{out[-2000:]}")
+
+    def kill_bg_task(task_id: str = "") -> str:
+        """终止 run_python/run_shell 超时转后台的一次性任务（先 terminate，3s 不退再 kill）。
+        task_id 传具体 bg_id = 只杀该任务；留空 = 杀掉本 Agent 名下全部仍在运行的后台任务。
+        已结束的任务跳过。用于"任务起错了/跑飞了要停掉"的场景——仅 check_bg_task 能查、
+        此前没有任何工具能主动终止转后台进程（用户反馈"任务停不掉"）。"""
+        import time as _t
+        from real_tools import _bg_tasks, _graceful_kill
+        targets = []
+        if task_id:
+            t = _bg_tasks.get(task_id)
+            if not t:
+                return (f"[错误] 后台任务 '{task_id}' 不存在。当前登记: "
+                        f"{', '.join(_bg_tasks) or '(空)'}")
+            if t.get("finished"):
+                return f"「{task_id}」本就已结束（rc={t.get('returncode')}），无需终止。"
+            targets.append((task_id, t))
+        else:
+            _aid = getattr(agent, "agent_id", "_main_")
+            targets = [(bid, t) for bid, t in _bg_tasks.items()
+                       if not t.get("finished") and t.get("owner", agent) is agent]
+            if not targets:
+                return "(本 Agent 名下无正在运行的后台任务)"
+        killed = []
+        for bid, t in targets:
+            proc = t.get("proc")
+            if proc is None or proc.poll() is not None:
+                continue
+            if _graceful_kill(proc):
+                killed.append(bid)
+                t["finished"] = True
+                t["returncode"] = proc.returncode
+                t["finished_at"] = _t.time()
+                t["stopped"] = True
+        return (f"🛑 已终止后台任务: {', '.join(killed)}" if killed
+                else "(目标进程都已退出，无需终止)")
 
     def service_logs(name: str, lines: int = 50) -> str:
         """查看某个后台服务最近 N 行输出日志。name 是 start_service 时起的名字。"""
@@ -280,8 +322,16 @@ def make_background_tools(agent) -> list:
                 rows.append(f"{bid} [{t.get('name')}] {state} rc={t.get('returncode')} 输出{len(t.get('output', []))}行")
             return "; ".join(rows) or "无后台任务"
 
+        # 立刻响应模式：插话到达时立即取消等待并返回（同 sleep 的 wake_on_message，
+        # 但这里看的是 _interrupt_event——用户手动插话才置位，schedule immediate 不置位）。
+        _immediate = (getattr(agent, "interrupt_mode", "boundary") == "immediate"
+                      and getattr(agent, "_interrupt_event", None) is not None)
+
         _last = None
         while True:
+            if _immediate and agent._interrupt_event.is_set():
+                return (f"[wait_until] 🛑 用户插话打断等待（已等 {_t.time()-_t0:.1f}s，条件仍未满足）。"
+                        f"插话已在上下文里，请先处理；仍要等可重新调用 wait_until。现场：{_snapshot()}")
             try:
                 val = eval(cond, {"__builtins__": {}}, sandbox)
             except Exception as e:
@@ -309,7 +359,7 @@ def make_background_tools(agent) -> list:
         return svc.remove_watcher(name, getattr(agent, "agent_id", "_main_"))
 
     return [Tool(start_service), Tool(stop_service), Tool(list_services),
-            Tool(service_logs), Tool(service_stdin), Tool(check_bg_task),
+            Tool(service_logs), Tool(service_stdin), Tool(check_bg_task), Tool(kill_bg_task),
             Tool(wait_until, param_descriptions={
                 "condition": ("Python 布尔表达式（受限沙箱）。可用：task_done(id)/task_running(id)/task_rc(id)/"
                               "task_output(id)/task_tail(id,n)/task_lines(id)/task_count()、"

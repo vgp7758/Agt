@@ -568,6 +568,8 @@ def read_config(agent) -> dict:
             pass
         cfg["hook_timeout"] = _cfg2.load_hook_timeout()
         cfg["fold_deep_tools"] = _cfg2.load_fold_deep_tools()
+        cfg["condense_history_reasoning"] = _cfg2.load_condense_history_reasoning()
+        cfg["interrupt_mode"] = getattr(agent, "interrupt_mode", None) or _cfg2.load_interrupt_mode()
         cfg["tiering_mode"] = _cfg2.load_tiering_mode()
         cfg["enable_snapshots"] = _cfg2.load_enable_snapshots()
     except Exception:
@@ -575,6 +577,7 @@ def read_config(agent) -> dict:
         cfg["panic_context_window"] = 0
         cfg["hook_timeout"] = 300
         cfg["fold_deep_tools"] = False
+        cfg["condense_history_reasoning"] = True
     # 统一辅助模型（存 settings.json；空=跟随主模型）：recap/RAG检索/工作流LLM默认共用
     cfg["utility_model"] = getattr(agent, "utility_model", "") or ""
     # NanoJev 意图服务（用户提案 2026-09-22；intent_nano 节点用；读盘直取——回填设置面板）
@@ -832,6 +835,41 @@ def apply_config(agent, values: dict) -> list:
                            + "（已存 settings.json + 即时生效）")
         except Exception as e:
             results.append(f"⚠️ fold_deep_tools 设置失败：{e}")
+    # condense_history_reasoning：历史轮 reasoning 瘦身（存 settings.json + 即时生效——冻结缓存
+    # key 含瘦身位，切换时清缓存让全部轮按新形态重渲染；估算口径 _shape_weight_tables 也每次读开关）
+    if "condense_history_reasoning" in values:
+        v = values.pop("condense_history_reasoning")
+        try:
+            val = _to_bool(v)
+            import config
+            saved = config.load_runtime_settings(); saved["condense_history_reasoning"] = val
+            config.save_runtime_settings(saved)
+            agent.session._frozen_renders.clear()
+            results.append(f"✅ condense_history_reasoning = {val}"
+                           + ("（非当前轮的历史 reasoning 只保留最后一句；当前轮全量）" if val
+                              else "（历史轮按档位 rcap 截断，档1 原样）")
+                           + "（已存 settings.json + 即时生效）")
+        except Exception as e:
+            results.append(f"⚠️ condense_history_reasoning 设置失败：{e}")
+    # interrupt_mode：插话响应模式（存 settings.json + 即时生效——主/子 Agent 都读同一个
+    # config.load_interrupt_mode()，改完下一步即按新模式处理插话，无需重启）。
+    if "interrupt_mode" in values:
+        v = values.pop("interrupt_mode")
+        try:
+            val = str(v or "").strip().lower()
+            if val not in ("boundary", "immediate"):
+                raise ValueError(f"只能是 boundary / immediate，收到 {v!r}")
+            import config
+            saved = config.load_runtime_settings(); saved["interrupt_mode"] = val
+            config.save_runtime_settings(saved)
+            # 主 Agent 即时切换；子 Agent 构造时从盘读、无实例则下次读盘跟随
+            setattr(agent, "interrupt_mode", val)
+            results.append(f"✅ interrupt_mode = {val}"
+                           + ("（边界响应：等当前步结束再带插话）" if val == "boundary"
+                              else "（立刻响应：插话打断当前步/工具，LLM 取消后带插话重推）")
+                           + "（已存 settings.json + 即时生效）")
+        except Exception as e:
+            results.append(f"⚠️ interrupt_mode 设置失败：{e}")
     # detail_base：每组基础字符数（存 settings.json + 改 toollog 模块变量即时生效）。
     # detail_step 全局字段已删（用户裁定 2026-09-15）：步距衰减只认模型卡片 detail_step（未填=0 不衰减）。
     # 收到 detail_step 时不再落盘，只提示去向。
@@ -2476,10 +2514,12 @@ def _cmd_context(ctx: CommandContext, args):
     win = s.max_effective_context_window
     panic = 0
     fold_on = False
+    cond_r = True
     try:
         import config as _cfg
         panic = s.panic_window   # 三层链实际生效值（2026-11-10：settings 显式 > 卡片 > 卡片窗口×2）
         fold_on = _cfg.load_fold_deep_tools()
+        cond_r = _cfg.load_condense_history_reasoning()
     except Exception:
         pass
     if win:
@@ -2489,7 +2529,8 @@ def _cmd_context(ctx: CommandContext, args):
         if panic:
             print(f"保命线: {panic:,}（轮内超此线才应急折叠；当前余量 {max(panic - bd['total_tokens'], 0):,}）")
         print(f"折叠计划: _planned_fold={s._planned_fold} 轮 | 已毕业边界 {len(s._tier_boundaries)} 个"
-              f" | max_level={s.max_level} | fold_deep_tools={'开' if fold_on else '关'}")
+              f" | max_level={s.max_level} | fold_deep_tools={'开' if fold_on else '关'}"
+              f" | condense_history_reasoning={'开' if cond_r else '关'}")
     else:
         print(f"\n投影估算: ~{bd['total_tokens']:,} tok（未配 max_effective_context_window，走 recent_window 路径）")
         if s.global_summary:
@@ -2654,6 +2695,7 @@ def build_default_registry() -> CommandRegistry:
         "/config panic_context_window 160000  保命阀阈值（全局显式覆盖；0=三层链默认：模型卡片 panic_context_window > 卡片窗口×2；轮内超此线才应急折叠，一次压回75%计划水位）\n"
         "/config hook_timeout 300    同步钩子工作流超时秒数（超时结果丢弃不卡主循环；0=不限；async钩子不受限）\n"
         "/config fold_deep_tools true  超深档(超过max_level)轮的工具调用整体折叠成一行标注，保留回复+reasoning原文\n"
+        "/config condense_history_reasoning false  历史轮 reasoning 瘦身（默认 true：非当前轮 reasoning 只留最后一句，当前轮全量；存档不受影响可 recall）\n"
         "/config fallback_chain glm,deepseek,qwen   回退链\n"
         "/config scenarios            调用场景策略组管理：list（默认）/ set <名> [描述] <卡1,卡2,...> / add <名> [描述] [卡] / del <名>（default 禁删；链空=跟随主模型）\n"
         "/config dump_projections true  投影转储（调试用；子 Agent 构造时读 settings 同步跟随）\n"

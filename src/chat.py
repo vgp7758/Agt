@@ -435,6 +435,11 @@ def _install_signal_handlers(agent, work_q):
             agent._stop_flag = True    # 让正在跑的 agent.run 尽快中断
         except Exception:
             pass
+        try:
+            from real_tools import stop_agent_processes
+            stop_agent_processes(agent)   # 连带终止 run_python/run_shell 子进程
+        except Exception:
+            pass
         work_q.put(None)               # 让 _run_loop 退出 → finally 清理
 
     sigs = [signal.SIGTERM]
@@ -978,6 +983,11 @@ def web_main(port=None):
     except KeyboardInterrupt:
         print("\n⏹ 已请求停止，等当前步完成…")
         agent._stop_flag = True
+        try:
+            from real_tools import stop_agent_processes
+            stop_agent_processes(agent)
+        except Exception:
+            pass
         work_q.put(None)
         worker.join(timeout=120)
     finally:
@@ -1084,6 +1094,13 @@ def main():
         _quit_state["count"] += 1
         if _quit_state["count"] == 1:
             agent._stop_flag = True
+            try:
+                from real_tools import stop_agent_processes
+                _killed = stop_agent_processes(agent)
+                if _killed:
+                    print(f"🛑 已连带终止 {len(_killed)} 个子进程", flush=True)
+            except Exception:
+                pass
             print("\n⏹ 已请求停止当前任务（等当前步返回后回到输入）。再按一次 Ctrl+C 退出。", flush=True)
         else:
             _quit_state["quit"] = True
@@ -1201,6 +1218,11 @@ def main():
         # 兜底：SIGINT 处理器注册失败时才走到这（默认 KeyboardInterrupt 行为）→ 退出
         print("\n⏹ 已请求停止，等当前步完成…")
         agent._stop_flag = True
+        try:
+            from real_tools import stop_agent_processes
+            stop_agent_processes(agent)
+        except Exception:
+            pass
         work_q.put(None)
         worker.join(timeout=120)
     finally:

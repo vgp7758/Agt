@@ -601,6 +601,30 @@ def load_fold_deep_tools() -> bool:
         return False
 
 
+def load_condense_history_reasoning() -> bool:
+    """历史轮 reasoning 瘦身（settings.json 的 condense_history_reasoning；默认 True）。
+    开启后：历史轮（非当前轮）的 reasoning_content 只保留最后一句——历史轮成果已沉淀为
+    answer 与工具调用，reasoning 膨胀快、对当前轮 CoT 价值有限（用户裁定 2026-12-06）；
+    当前轮 reasoning 恒全量（CoT 价值最高）。关闭后：旧行为（档1 原样 / 档2+ 按 rcap 截断）。"""
+    try:
+        return bool(load_runtime_settings().get("condense_history_reasoning", True))
+    except Exception:
+        return True
+
+
+def load_interrupt_mode() -> str:
+    """用户中途插话的响应模式（settings.json 的 interrupt_mode；默认 boundary）。
+    boundary = 边界响应（现状/Claude Code 做法）：等当前推理/工具结束，下一步才带插话；
+    immediate = 立刻响应（WorkBuddy 做法）：插话到达即打断当前步——正在跑的
+    run_python/run_shell 转后台、sleep/wait_until 立即返回、LLM 推理取消并带插话重推。
+    白名单校验防脏值写进 settings.json 后把主循环带偏。"""
+    try:
+        v = str(load_runtime_settings().get("interrupt_mode", "boundary") or "boundary").strip().lower()
+        return v if v in ("boundary", "immediate") else "boundary"
+    except Exception:
+        return "boundary"
+
+
 def load_tiering_mode() -> str:
     """分档算法模式（settings.json 的 tiering_mode；默认空 = 现行「轮数卫生毕业 + 体积压力收敛」算法）。
     "steps" = 按步数分档的确定性阶梯（用户提案 2026-10-10）：档1≤500步（溢出划最早 ≤300 步给档2）/

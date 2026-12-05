@@ -25,7 +25,7 @@ from datetime import datetime
 from typing import Callable, Optional, List
 
 from background import ServiceManager, Scheduler
-from llm_client import LLMClient, ImageUnsupportedError
+from llm_client import LLMClient, ImageUnsupportedError, LLMCancelled
 from log import configure_logging
 from longterm_memory import ensure_ltm
 from plan_tools import restore_active_plan, clear_active_plan, _format_plan_block, PLAN_STORE
@@ -386,6 +386,10 @@ class Agent:
         # llm.switch_model → 这里回调 _on_model_switch（窗口副本同步 + 旧形态 flush + 档位
         # 建档 adopt-or-recalc）。主/子 Agent 各自注入（各自 session 独立建档，天然隔离）。
         self.llm.on_switch = self._on_model_switch
+        # 显式缓存稳定 key（2026-12-06 用户提案）：Session 持有持久化 key，LLMClient 只在发请求时取。
+        # 主/子 Agent 各自 session 独立——key 按 provider+session 隔离，天然不串缓存。
+        self.llm.prompt_cache_key_provider = lambda provider, template=None: \
+            self.session.get_prompt_cache_key(provider, template)
         # —— 队友 recap 已读表（用户提案 2026-09-30）：观察到的队友 recap 变化 → 标脏
         # （看板/团队投影提示"从什么变成什么"），与该队友互动（agent_prompt/ask/notify/query、
         # remote_*）时清脏。挂在 session.extra_state 上随档持久化（重启延续已读状态）。
@@ -441,6 +445,19 @@ class Agent:
         self.active_spec_id: Optional[str] = None    # 当前活动 spec id（= 文件名 stem）；None=无活动 spec
         self.active_spec: Optional[dict] = None      # 当前活动 spec 完整 dict（单一事实源）
         self.pending_messages: List[str] = []  # 用户插入的消息队列（忙时插话 + schedule immediate 的步边界打断通道）
+        # —— 插话响应模式（设置页 interrupt_mode；默认 boundary=边界响应）——
+        # boundary：现状（Claude Code 做法）——插话入队，等下一步边界注入；
+        # immediate：WorkBuddy 做法——插话到达即置 _interrupt_event，各执行点（LLM 流式/
+        # run_python|run_shell/sleep/wait_until）响应中断并让本步尽快带插话重来。
+        # 从盘读，主/子 Agent 构造时各自取同一全局配置（设置页改完主 Agent 由 apply_config setattr）。
+        try:
+            import config as _cfg_im
+            self.interrupt_mode: str = _cfg_im.load_interrupt_mode()
+        except Exception:
+            self.interrupt_mode = "boundary"
+        self._interrupt_event = threading.Event()   # 立刻响应模式的插话中断信号（本轮结束/注入后 clear）
+        self._interrupt_lock = threading.Lock()     # pending_messages 原子取用（避免 append 与 clear 竞态丢消息）
+        self._pending_interrupt_text: str = ""      # 中断触发时快照的插话原文（重推注入用，避免与队列竞态）
         # —— 工具没收（p_c0eebb19 步 5，2026-11-27）——
         # main 可经 agent_revoke 立刻收回子 Agent 的工具并中断其工作：置位后工具 fail-closed、
         # 步边界断轮、sleep 分片提前返回、名下后台进程终止。agent_prompt 再派活时自动清位恢复。
@@ -2219,15 +2236,42 @@ class Agent:
             pass
 
     def queue_user_message(self, text: str):
-        """将用户消息加入队列（等下一步边界注入当前任务上下文；任何模式均可用）。
-        供 web/CLI 忙时插话：消息会在当前轮的下一步作为 user_hint 注入，模型当步可见、可改向。"""
-        self.pending_messages.append(text)
+        """将用户消息加入队列。boundary 模式（默认）：等下一步边界注入（Claude Code 做法）；
+        immediate 模式（设置页 interrupt_mode=immediate）：置位 _interrupt_event 立刻打断当前步——
+        LLM 流式推理取消重推、run_python/run_shell 转后台、sleep/wait_until 立即返回。
+        两种模式都在下一步边界由 _drain_pending() 统一注入，保证插话不丢、不重复。"""
+        with self._interrupt_lock:
+            self.pending_messages.append(text)
+            _qsize = len(self.pending_messages)
+            _immediate = getattr(self, "interrupt_mode", "boundary") == "immediate"
+            if _immediate and getattr(self, "session", None) is not None \
+                    and getattr(self.session, "_current", None) is not None:
+                # 只在本轮活跃时打断；闲时入队走正常新轮（不误触一个不存在的 LLM 调用）。
+                self._interrupt_event.set()
         try:   # 与 push_message 对称（2026-11-06·回执双消费修复）：append 已成后 emit 抛异常
               # 不该把"已投递"炸成"未投递"——调用方（deliver_notice 兜底等）会误判重投。
-            self._emit({"type": "message_queued", "text": text, "queue_size": len(self.pending_messages)})
+            self._emit({"type": "message_queued", "text": text, "queue_size": _qsize,
+                        "mode": "immediate" if _immediate else "boundary"})
         except Exception as _e:
             _LOG.warning("queue_user_message _emit 失败（不影响入队）: %s", _e)
         return True
+
+    def _drain_pending(self) -> str:
+        """原子取出当前所有插话并清空队列（步边界/中断重推共用的唯一消费口）。
+        返回拼接后的注入文本（空串=无插话）。同时清中断事件，避免下一步误判。"""
+        with self._interrupt_lock:
+            if not self.pending_messages:
+                self._interrupt_event.clear()
+                return ""
+            inject = "；".join(self.pending_messages)
+            self.pending_messages.clear()
+            self._interrupt_event.clear()
+        self._emit({"type": "message_injected", "text": inject})
+        try:
+            self.session._emit_event({"event": "inject", "text": inject})
+        except Exception:
+            pass
+        return inject
 
     _PENDING_SRC_MERGE = "pending_user"     # /pending 默认：合并成一轮（worker 批合并）
     _PENDING_SRC_EACH = "pending_each"      # /pending -each：逐条成轮（每条独立一轮、原文、普通 user 气泡）
@@ -3201,6 +3245,16 @@ class Agent:
                     for step_num in range(1, self.max_steps + 1):
                         self._hb_ts = time.time()   # 心跳：步循环顶（看门狗判卡死的步进展信号）
                         if self._stop_flag:
+                            # 连带终止本 Agent 名下的 run_python/run_shell 子进程（前台 + 已转后台）。
+                            # 用户停止本轮 ≠ 只停对话——进程继续在后台跑就是"停不掉"的体感来源。
+                            try:
+                                from real_tools import stop_agent_processes
+                                _killed = stop_agent_processes(self)
+                                if _killed:
+                                    self._emit({"type": "system",
+                                                "text": f"🛑 已连带终止 {len(_killed)} 个子进程"})
+                            except Exception:
+                                pass
                             self._emit({"type": "interrupted"})
                             self.session.abort_current_turn("（被用户停止）")
                             return ""
@@ -3246,20 +3300,8 @@ class Agent:
                                     pass
                             _LOG.info("Agent %s 步边界被没收断轮（原因：%s）", self.agent_id, _rv_reason)
                             return _rv_text
-                        if self.pending_messages:
-                            inject = "；".join(self.pending_messages)
-                            self.pending_messages.clear()
-                            self._emit({"type": "message_injected", "text": inject})
-                            # 插话留痕（p_c0eebb19 步 6，2026-11-27）：落进该 agent 自己的
-                            # events.jsonl（与 turn_start/step/turn_end 同一入口）——子 Agent
-                            # on_event=None 时 _emit 没人收，插话此前只在投影里、events 流无痕。
-                            try:
-                                self.session._emit_event({"event": "inject", "text": inject})
-                            except Exception:
-                                pass
-                            self.session._current._pending_step_hint = inject
-                        else:
-                            self.session._current._pending_step_hint = None
+                        inject = self._drain_pending()
+                        self.session._current._pending_step_hint = inject or None
                         msgs = self._chat_msgs()
                         _t_num = len(self.session.turns)   # 与 _dump_projection 同源（对上 projections/t{N}_s{M} 文件名）
                         _s_num = len(self.session._current.steps) if self.session._current else 0
@@ -3273,8 +3315,33 @@ class Agent:
                         # 渲染（thinking 全追加进首组）+ 2~N 步的 [工具调用后] 钩子折进第 1 步。
                         self._emit({"type": "step", "n": step_num, "tokens": self.cumulative_tokens,
                                     "model": self.llm.model_name})
-                        resp = self.llm.chat(msgs, tools=tool_schemas, scene=f"react·{self.agent_id}",
-                                             turn=_t_num, step=_s_num, _chain=_rc)
+                        # 立刻响应模式：传 cancel_event 让流式推理可被用户插话中途取消。
+                        # boundary 模式传 None → llm.chat 走原非流式路径，行为零变化。
+                        _immediate = getattr(self, "interrupt_mode", "boundary") == "immediate"
+                        _cancel_ev = self._interrupt_event if _immediate else None
+                        _llm_cancelled = 0
+                        while True:
+                            try:
+                                resp = self.llm.chat(msgs, tools=tool_schemas,
+                                                     scene=f"react·{self.agent_id}",
+                                                     turn=_t_num, step=_s_num, _chain=_rc,
+                                                     cancel_event=_cancel_ev)
+                                break
+                            except LLMCancelled:
+                                # 用户插话打断了本步推理：把打断期间新到的插话取出来，
+                                # 追加为一条 user 消息后重推本步（旧的 _pending_step_hint 已在 msgs 里）。
+                                # 限次防插话风暴无限循环；不重调 _chat_msgs()——它有清 hook_notes 等副作用。
+                                _llm_cancelled += 1
+                                _extra = self._drain_pending()
+                                if _extra:
+                                    msgs = msgs + [{"role": "user",
+                                                    "content": "📨〔用户中途补充，非新一轮〕\n" + _extra}]
+                                if _llm_cancelled >= 5:
+                                    self._emit({"type": "warn",
+                                                "text": "⚠️ 连续 5 次推理被插话打断，本步强制继续处理（防死循环）"})
+                                    _cancel_ev = None
+                                    continue
+                                continue
                         self._hb_ts = time.time()   # 心跳：LLM 调用完成（LLM 网络挂起时静默从这里起算）
                         _LOG.debug("step %d 累计token=%d model=%s", step_num, self.cumulative_tokens,
                                     self.llm.model_name)
@@ -3687,6 +3754,11 @@ class Agent:
                     return f"[模型 {self.llm.model_name} 端点不支持图片输入，降级重试仍未成功：{e}]"
                 continue
             except KeyboardInterrupt:
+                try:
+                    from real_tools import stop_agent_processes
+                    stop_agent_processes(self)
+                except Exception:
+                    pass
                 self._emit({"type": "interrupted"})
                 self.session.abort_current_turn("（被用户停止）")   # 与 stop_flag 路径统一文案（旧"（被用户中断）"不在 _INTERRUPT_MARKS，resume 会拒绝）
                 return ""

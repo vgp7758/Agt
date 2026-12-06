@@ -92,3 +92,5 @@ bp/
 test/test_git_repo_dir.py
 tests/test_interrupt_mode.py
 tests/test_stop_bg_tasks.py
+# 提交工具的自动探测状态（git_commit 每次提交后重写，ignore 掉）
+.agent/git.json

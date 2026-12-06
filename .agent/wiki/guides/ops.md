@@ -28,6 +28,12 @@ memories/ 三类记忆、episodic 召回流水线与 `/memory` 管理页见 [长
 
 **排障要点**：新会话 events 里看不到 reasoning 属正常（在旁车表里），别怀疑丢失；**旧档仍内联、本体不重写**，需人工跑 `python tools/backfill_reasoning_db.py <sessions_root>` 补录才获益（幂等、不重写 events）。详见 [context-engine · reasoning 入表](../architecture/context-engine.md#reasoning-入表-render_charsdbevents-剥离--查表回填session-load-提速-212x2026-12commit-2113295)。
 
+### toollog.jsonl 主读迁进 render_chars.db（2026-12，commit 9954695）
+
+与 reasoning 同款的第二笔：repo 共享的 `sessions/toollog.jsonl`（98MB / 28946 条）冷读 47s，已**迁进同一旁车库** `render_chars.db` 的 `toollog` 表（`tl_meta` 存 done + pos 水位）——**jsonl 保留双写**（人可读备份），`load_from_jsonl` 改读表、未迁移则回退 jsonl 并后台自动迁移。冷读 47.05s → **0.57–0.79s（≈82x）**。
+
+**排障要点**：`toollog.jsonl` 变「备份」但**不能删**（db 之外唯一副本），`toollog.jsonl.bak` 是迁移时点的快照；`render_chars.db` 现承载**四类数据**（渲染字符缓存 / `step_rsn` / `turn_rsn` / `toollog`）——**单点损坏连带丢工具详情与 reasoning**，别随意删重建。机制与两个施工坑见 [toollog · 入表](../features/toollog.md#toollog-入表-render_charsdbjsonl-迁入-sqlite--双写--pos-水位尾补扫冷读-82x2026-12commit-9954695)。
+
 ## 存档写盘容错：session 落盘失败不再阻塞 react（2026-09-02，commit e5f2733）
 
 **症状（用户报告，night_tasks #1）**：session 里写的几个 jsonl / json 文件（toollog.jsonl / events.jsonl / meta.json / _origin.txt）写入失败时直接异常、阻塞 react 运作。

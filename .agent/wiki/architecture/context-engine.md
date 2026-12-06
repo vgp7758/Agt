@@ -902,7 +902,7 @@ decide 强制重算 / _chat_msgs 顺序）。
 
 **职责与动机**：长会话（aa 54MB / 2588 轮）的 reasoning 内联在 `events.jsonl`，`Session.load` 回放慢（13.27s）且 reasoning 体积膨胀快。把 reasoning 从 events **剥离进 SQLite 旁车表**、load 时**查表回填**——投影逐字节不变，但 load 提速 **2.12x**、events 大幅瘦身。与 [历史轮 reasoning 瘦身](#历史轮-reasoning-瘦身condense_history_reasoning默认开2026-12-06用户裁定) 是两道不同的闸：**那道治投影膨胀（存档原文完整），这道治存档/load 膨胀（存档改形态、load 回填保证投影一致）**。
 
-**库与表**：`_rsn_db` 复用 [渲染字符缓存](#steps-分档模式确定性阶梯2026-10-10-用户提案-commit-ed6ab2d2026-10-13-触发口径改字符数) 的 `sessions/render_chars.db`（**WAL 同库共享**），新建 `step_rsn` / `turn_rsn` 两表。
+**库与表**：`_rsn_db` 复用 [渲染字符缓存](#steps-分档模式确定性阶梯2026-10-10-用户提案-commit-ed6ab2d2026-10-13-触发口径改字符数) 的 `sessions/render_chars.db`（**WAL 同库共享**），新建 `step_rsn` / `turn_rsn` 两表。同库后来还收了 `toollog` 表（工具详情迁出 JSONL，见 [toollog · 入表](../features/toollog.md)）——**该库现承载四类数据，删/坏连带丢工具详情与 reasoning**。
 
 **写侧（src/session.py）**：
 - `add_step` / `finish_turn` 写表 + 剥离事件内联 reasoning：事件里只留 `rsn`/`arsn` 标记 + `rsn_k`/`arsn_k` 键 + tail 预计算

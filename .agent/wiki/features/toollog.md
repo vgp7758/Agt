@@ -1,6 +1,6 @@
 # toollog · 工具调用详情库（ToolLog）· repo 共享单文件 + call_id=「&lt;session_id&gt;-N」
 
-> `src/toollog.py`。工具调用在 events/steps 里只存 `call_id`，完整的 `name / arguments / result` 存这里；组装上下文时按 call_id 召回 + 按步距衰减摘要。**2026-10-09 起落盘形态从「每 session 一份」改为「一个 repo 一份共享 JSONL」**（`sessions/toollog.jsonl`），`call_id = "<session_id>-N"` 自带归属——分支 / 子 Agent 的工具详情从 id 直读归属，跨 session 物理不撞。
+> `src/toollog.py`。工具调用在 events/steps 里只存 `call_id`，完整的 `name / arguments / result` 存这里；组装上下文时按 call_id 召回 + 按步距衰减摘要。**2026-10-09 起落盘形态从「每 session 一份」改为「一个 repo 一份共享 JSONL」**（`sessions/toollog.jsonl`），`call_id = "<session_id>-N"` 自带归属——分支 / 子 Agent 的工具详情从 id 直读归属，跨 session 物理不撞。**2026-12 起主读路径迁进旁车库 `render_chars.db` 的 `toollog` 表**（jsonl 双写保留作备份，冷读提速 ≈82x，见下文「入表」章）。
 
 ## 职责与数据形态
 
@@ -15,9 +15,10 @@
 | `_path=None`（session 未绑定 / name 未就绪） | record 只进内存 buffer |
 | `set_path` 时文件**不存在** | flush 内存全量建立文件 |
 | `set_path` 时文件**已存在** | 假定已 load，**不重写** |
-| 已绑定 | record → 内存 + `_append_line` 一行（写失败静默吞——内存里仍有，主循环不阻塞） |
+| 已绑定 | record → 内存 + `_append_line` 一行 + （db 模式）`INSERT OR REPLACE` 进表（见下文「入表」章） |
+| 写 jsonl 失败 | **3 次重试（10ms 退避）+ 末次 warning**，内存里仍在，主循环不阻塞（2026-12 由 `except: pass` 升级——静默丢整行曾让迁移并发压测丢数据） |
 
-`load_from_jsonl` 流式读全部 entry 并**恢复 counter**（`_own_counter_from` 只数本前缀的序号）。
+`load_from_jsonl` 流式读全部 entry 并**恢复 counter**（`_own_counter_from` 只数本前缀的序号）；db 模式下改走 `render_chars.db` 的 `toollog` 表（未迁移则回退 jsonl，见下节）。
 
 ## repo 共享单文件（2026-10-09 二轮定稿，commits 1c320c8 + f0d1e92）
 
@@ -55,6 +56,51 @@ repo 级共享单文件解决的是**落盘**（一个 repo 一份 JSONL，见�
 **与上节的关系**：落盘形态不变（仍是 repo 一份 `sessions/toollog.jsonl` append-only）；变的是进程内不再重复持有同一份数据的多个副本。
 
 **状态**：✅ 已随 v0.35.17 打包上线（2026-11-27；同批内存治理：向量栈懒加载 + [vector_hub](vector-hub.md) 机器级共享）。
+
+## toollog 入表 render_chars.db：jsonl 迁入 SQLite + 双写 + pos 水位尾补扫，冷读 82x（2026-12，commit 9954695）
+
+**动机**：repo 共享单文件（上文）解决了落盘重复，但**冷启动解析**成了新瓶颈——生产 `sessions/toollog.jsonl` 98MB / 28946 条，`load_from_jsonl` 冷读 **47.05s**（热读 0.94s）。做法与 [reasoning 入表](../architecture/context-engine.md) 同款：**迁进 SQLite 旁车、load 改读表**，jsonl 保留双写。
+
+**库与表**：`_tl_db` 复用 `sessions/render_chars.db`（**WAL 同库**，与 `step_rsn` / `turn_rsn` / 渲染字符缓存共存），新建：
+
+| 表 | 内容 |
+|---|---|
+| `toollog` | 一行一次调用，`call_id` 主键 → `name / arguments / result / step / turn`（`_entry_to_row` / `_row_to_entry` 双向映射） |
+| `tl_meta` | 迁移水位与状态：`done` 标记 + `pos`（已并入 jsonl 的字节偏移） |
+
+`_tl_db` **刻意不 import session**（复用 sessions 根的路径算法自持），避免与 session → toollog 的依赖成环。
+
+**写侧（双写）**：`record` / `set_path` 同时 `INSERT OR REPLACE` 进表（`ToolLog.db_mode` / `_db_put` / `_tl_store_conn`）**并保留 jsonl append**——jsonl 仍是唯一人可读备份与非 SQLite 副本，二者幂等、互不覆盖。
+
+**读侧（`load_from_jsonl` db 分支）**：`tl_meta.done` 已置位 → `_store_fill_from_db` 直接读表；未迁移 → **回退读 jsonl** 并顺手触发迁移（零人工、无感）。表不存在静默降级回 jsonl。
+
+**pos 水位尾补扫（设计外补强，闭合切换窗口）**：迁移完成时旧代码进程（如运行中的 9000）仍只写 jsonl，单靠「迁移那一刻尾补扫」会漏掉之后的新行。故 db 模式下每次 load 按 `tl_meta.pos` **补扫 jsonl 增量行**再读表（`_tl_sync_tail`，幂等、每次只扫增量）。生产计时里已现场生效（db 表 28948 行 → load 得 28957 条，差值是迁移后新写行被捞回，**不是数据不一致**）。
+
+**后台迁移（`start_background_migration`）**：
+
+- `_tl_backup` 先落 `toollog.jsonl.bak` → `_tl_scan_into` 分批 2000 行入表、**坏行跳过不中断** → 置 `done` + `pos`
+- load 末尾起 daemon 线程，不阻塞首轮对话；`jsonl 文件 > 5MB` 才触发（小档直接读 jsonl 更划算），每 repo 一次、结果落 `tl_meta` 不重跑
+- CLI 手动通道 `tools/migrate_toollog_db.py`（幂等、`--dry-run`，与 `tools/backfill_reasoning_db.py` 同风格）
+
+**施工中抓到的两个真坑（均已修，改动限 toollog.py 内部、接口未动）**：
+
+1. **备份必须 `shutil.copyfile`，禁用 `copy2`**——Windows 上 copy2 的 `copystat` 会**锁源文件**，令并发 append 抛 `PermissionError`；实测 200 次写丢 30+ 行（症状：迁移期间 jsonl 少几行）
+2. **`_append_line` 旧实现 `except: pass` 会静默丢整行**（同一 PermissionError 触发）——改为 **3 次重试（10ms 退避）+ 末次记 warning**。这是既有隐患，迁移的并发压测把它放大才暴露；修复后并发压测 0 丢行
+
+**验证（2026-12 施工轮，commit 9954695）**：
+
+- `test/test_toollog_db.py` 七场景 **42 断言**（含并发场景，连跑 6 轮稳定），隔离 tempfile 不碰生产；CLI 场景另 8 项
+- 回归：`test_reasoning_db` 25 / `test_history_reasoning_condense` 16 / `test_reasoning_condense` 13 全绿（合计 96 断言）
+- 生产真实计时（28946 条）：jsonl 冷 47.05s / 热 0.94s → **db 0.57–0.79s（冷态 ≈82x 提速）**
+- 生产迁移实跑：`28947 行入表 / 坏行 1 跳过 / 5.02s`，备份 `toollog.jsonl.bak`（98MB）；抽样 300 条与 jsonl **逐字段零差异**
+
+**注意事项 / 遗留**：
+
+- `render_chars.db` 因多表共库增长（62MB 起），与 `step_rsn`/`turn_rsn` 同命：**删它 = 连带丢 reasoning 与工具详情**（events 仍在，投影退出「（详情已失效）」降级）
+- `.bak` 无自动清理策略（该 repo 98MB 留 E 盘），确认稳定后可人工删——它是 db 之外唯一副本，建议观察数日再清
+- 引擎层改动，`/restart` 生效；重启前旧进程写 jsonl、新进程双写 db+jsonl，`INSERT OR REPLACE` 幂等 + 启动瞬间尾补扫兜住，**不会丢数据**
+- 其它 repo 的 sessions 根在 jsonl **首次超 5MB 的 load** 时自动后台迁移一次（设计预期，零人工）
+- 与上一节的边界：**内存态进程内共享不变**，本次只改**落盘主读路径**（jsonl → db），`call_id` 形态与 counter 分区照旧
 
 ## call_id 三代形态
 
@@ -121,7 +167,7 @@ call_again(call_id)   # 如 call_again("a-1024")
 
 ## 注意事项
 
-- 共享文件删/坏 = **全 repo 失去工具详情**（events 仍在，投影里工具结果变「（详情已失效）」）
+- 共享文件删/坏 = **全 repo 失去工具详情**（events 仍在，投影里工具结果变「（详情已失效）」）；现已入 `render_chars.db`，**`toollog.jsonl` 降为备份但绝不能删**（db 之外唯一副本），同理 `render_chars.db` 也是单点（同库还有 `step_rsn`/`turn_rsn`）
 - 只 append，禁止按 session 重写/裁剪；一个 repo 只支持单实例运行（无跨进程锁，大 result 行理论可交错——[ops · 单实例约束](../guides/ops.md)）
 - 会话目录改名不影响旧 call_id（历史字面量），但新轮用新前缀（目录名即前缀来源）
 - 判别标准下 toollog 是「引擎写、工具读」的可观测性出口——**不外置**（[工具外置 · 四象限](../architecture/tool-externalization-criteria.md)）

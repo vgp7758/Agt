@@ -2535,14 +2535,27 @@ class Session:
             _LOG.info("system账本置dirty（下次投影归一化）：%s", reason)
 
     def _profile_fingerprint(self) -> str:
-        """投影相关 profile 指纹（模型名|vision 位|窗口）：save 落盘、load 对比——
-        变了才置 dirty 全量重刷（重启后首次请求按当前 profile 定型，用户提案
-        2026-09-30）；一致则延续账本（同模型重启 byte-stable → 端点缓存命中）。"""
+        """投影相关 profile 指纹（vision 位|窗口）——save 落盘、load 对比：变了才置 dirty 全量重刷
+        （重启后首次请求按当前 profile 定型，用户提案 2026-09-30）；一致则延续账本（同 profile
+        重启 byte-stable → 端点缓存命中）。
+
+        2026-12-06 用户裁定：**去掉模型名**——只要投影参数相同（vision 位 + 窗口）就视为同一
+        指纹，同参不同名的模型（多卡片指向同一后端/同窗口）不必各算一份档位建档。指纹只回答
+        “投影行为是否相同”，与卡片叫啥无关。旧格式（name|vision|window）由 _fp_matches 兼容。"""
         llm = getattr(self, "llm", None)
         return "|".join(str(x) for x in (
-            getattr(llm, "model_name", None),
             bool(getattr(llm, "vision_supported", False)),
             getattr(self, "max_effective_context_window", None)))
+
+    @staticmethod
+    def _fp_matches(saved: str, now: str) -> bool:
+        """指纹兼容比对（2026-12-06 指纹去名）：右对齐比较末段——旧格式 name|vision|window
+        与新格式 vision|window 只要末两段相同即匹配（升级后不白丢已有建档/不白刷账本）。"""
+        if not saved or not now:
+            return False
+        a, b = str(saved).split("|"), str(now).split("|")
+        n = min(len(a), len(b))
+        return n > 0 and a[-n:] == b[-n:]
 
     def invalidate_projection(self, reason: str, async_rebuild: bool = False) -> None:
         """投影惰性状态全失效，下次 messages_for_llm 按新 profile 全量重定型
@@ -2845,22 +2858,57 @@ class Session:
             _LOG.info("档位建档作废（%s 上次报超窗拒收）→ 重算定型", name)
             return None
         shape = self._read_tier_shape(name)
-        if not shape:
-            _LOG.info("档位建档未命中（%s 首次接手或建档已丢失）→ 重算定型", name)
-            return None
         _fp_now = self._profile_fingerprint()
-        if shape.get("profile_fp") != _fp_now:
-            _LOG.info("档位建档指纹不符（%s → 当前 %s）→ 重算：%s", shape.get("profile_fp"), _fp_now, name)
-            return None
+        _src = name
+        if shape and not self._fp_matches(shape.get("profile_fp"), _fp_now):
+            _LOG.info("档位建档指纹不符（%s → 当前 %s）→ 先试同指纹建档：%s", shape.get("profile_fp"), _fp_now, name)
+            shape = None
+        if not shape:
+            # 跨 provider 同参数建档复用（2026-12-06 用户裁定：指纹去名后同参模型共一份）——
+            # 当前 provider 无建档/指纹不符时，扫 sibling tier_*.json 找指纹匹配的（跳过超窗拒收过的、
+            # 同名的）→ 直接采用，不必重算。
+            shape, _src = self._find_sibling_shape(name, _fp_now)
+            if shape:
+                _LOG.info("跨 provider 同参建档采用（%s ← %s，指纹 %s）", name, _src, _fp_now)
+            else:
+                _LOG.info("档位建档未命中（%s 首次接手/指纹不符/无同参备案）→ 重算定型", name)
+                return None
         win = getattr(self.llm, "max_effective_context_window", None)
         if win:
             est, _mode = self._est_shape_tokens(shape)
             if est > int(win):
-                _LOG.info("档位建档超窗（est=%d[%s] > win=%d）→ 重算：%s", est, _mode, int(win), name)
+                _LOG.info("档位建档超窗（est=%d[%s] > win=%d，源 %s）→ 重算：%s", est, _mode, int(win), _src, name)
                 return None
-            _LOG.info("超窗校验通过（est=%d[%s] ≤ win=%d，余量 %d）：%s",
-                      est, _mode, int(win), int(win) - est, name)
+            _LOG.info("超窗校验通过（est=%d[%s] ≤ win=%d，余量 %d，源 %s）：%s",
+                      est, _mode, int(win), int(win) - est, _src, name)
         return shape
+
+    def _find_sibling_shape(self, name: str, fp_now: str) -> tuple:
+        """扫同目录其它 tier_*.json，找指纹匹配（_fp_matches）、非同名、未报超窗拒收的建档。
+        返回 (shape, 源 provider)；无→ (None, name)。指纹去名后同参不同名模型共享一份形态——
+        首次用过的模型算一次，其它同参卡片直接采用（用户裁定 2026-12-06·不各算一份）。
+        锚点 est 来自源模型的实测比率，仅作超窗估算参考（调用方仍对当前窗口做校验）。"""
+        sdir = getattr(self, "session_dir", None)
+        if not sdir:
+            return None, name
+        try:
+            import glob as _glob
+            _wx = getattr(self.llm, "_window_exceeded", None) or {}
+            for p in sorted(_glob.glob(str(Path(sdir) / "tier_*.json"))):
+                try:
+                    d = json.loads(Path(p).read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                src = str(d.get("provider") or "")
+                if not src or src == name or src in _wx:
+                    continue   # 同名/无效/源 provider 曾超窗拒收（形态不可信）
+                if self._fp_matches(d.get("profile_fp"), fp_now):
+                    return d, src
+        except Exception as e:
+            _LOG.warning("_find_sibling_shape 扫描失败（按无同参建档处理）：%s", e)
+        return None, name
 
     def adopt_tier_shape(self, shape: dict) -> None:
         """采用 provider 建档（运行中切换 / load 异 provider 启动 adopt 命中）：
@@ -5467,7 +5515,9 @@ class Session:
         # tier 建档命中分支会在下方决策树接管 dirty/_simple_pending 判定。
         try:
             _fp_now = s._profile_fingerprint()
-            if data.get("profile_fp") and data.get("profile_fp") != _fp_now:
+            # 指纹去名后的兼容比对（2026-12-06）：旧存档 name|vision|window 与新档 vision|window
+            # 末两段相同即视为同 profile——同参不同名模型切换/重启不白刷账本。
+            if data.get("profile_fp") and not s._fp_matches(data.get("profile_fp"), _fp_now):
                 s._system_ledger["dirty"] = True
                 s._simple_pending = True   # 异 profile 重启：load 完成后走简化分层定型（用户提案 2026-10-02）
                 _LOG.info("重启后 profile 变化（存档 %s → 当前 %s）——账本置 dirty，首次投影全量重刷",
@@ -5619,7 +5669,7 @@ class Session:
                 s.global_summary = str(_shape.get("global_summary"))
             if _shape.get("tiering_mode"):
                 s.tiering_mode = str(_shape.get("tiering_mode"))
-            if _shape.get("profile_fp") and _shape.get("profile_fp") != s._profile_fingerprint():
+            if _shape.get("profile_fp") and not s._fp_matches(_shape.get("profile_fp"), s._profile_fingerprint()):
                 s._system_ledger["dirty"] = True   # 卡片窗口/vision 位变过——形态结构仍可用，账本归一化
             s._simple_pending = False   # 文件形态已接管：不叠加简化重算（同 provider 重启语义）
         elif _has_meta_shape and (not _meta_provider or _meta_provider == _cur):

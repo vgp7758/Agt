@@ -1106,9 +1106,10 @@ class Agent:
         prev_name = str(prev.get("model_name") or self.model_name or "")
         prev_vision = bool(prev.get("vision_supported",
                                    getattr(self.llm, "vision_supported", False)))
-        # 旧 provider 指纹（窗口此刻还是旧值——必须在 ① 同步之前算）
+        # 旧 provider 指纹（窗口此刻还是旧值——必须在 ① 同步之前算）。
+        # 2026-12-06 指纹去名：只由投影参数（vision 位|窗口）构成，prev_name 不再参与。
         try:
-            old_fp = "|".join(str(x) for x in (prev_name, prev_vision,
+            old_fp = "|".join(str(x) for x in (prev_vision,
                                                self.session.max_effective_context_window))
         except Exception:
             old_fp = ""

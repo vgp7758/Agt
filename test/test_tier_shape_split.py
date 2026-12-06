@@ -245,9 +245,11 @@ def test_llm_switch_fires_on_switch(monkeypatch):
     assert calls[-1] == ("new-c", False, "new-b")              # 回退路径同样触发
 
 
-def test_on_model_switch_adopt_vs_recalc(tmp_path, monkeypatch):
+def test_on_model_switch_adopt_vs_recalc(tmp_path, monkeypatch, caplog):
+    import logging as _logging
     from agent import Agent
     emitted, inval = [], []
+    caplog.set_level(_logging.INFO, logger="agt.session")
 
     llm = FakeLLM("prov-a", win=100000)
     s = mk_session(tmp_path, llm, n_turns=5)
@@ -270,12 +272,15 @@ def test_on_model_switch_adopt_vs_recalc(tmp_path, monkeypatch):
     assert inval == []                                          # adopt 不触发重算
     assert s._planned_fold == 2 and s.global_summary == "B汇总"
     assert s._system_ledger["dirty"] is True
-    assert any("已采用" in str(e.get("text", "")) for e in emitted)
-    # flush 保真旧 provider：tier_prov-a.json 应以旧名+旧指纹写入（内存 shape）
+    assert any("已采用" in r.getMessage() for r in caplog.records)   # 2026-11-12 起走 _LOG.info 不再 emit
+    # flush 保真旧 provider：tier_prov-a.json 应以旧指纹写入（2026-12-06 指纹去名：不再含 provider 名）
     old_shape = s._read_tier_shape("prov-a")
-    assert old_shape and old_shape["profile_fp"] == "prov-a|False|100000"
+    assert old_shape and old_shape["profile_fp"] == "False|100000"
 
-    # recalc 分支：切到无建档的 prov-c
+    # recalc 分支：切到无建档的 prov-c——2026-12-06 指纹去名后，同参 provider 会跨卡复用
+    # （上面刚 flush 的 tier_prov-a.json 指纹 False|100000 正好匹配），所以要让 prov-c
+    # 参数不同（窗口 200000）才能验证重算分支。
+    llm.max_effective_context_window = 200000
     llm.model_name = "prov-c"
     Agent._on_model_switch(fake, "prov-c", False, prev={"model_name": "prov-b",
                                                         "vision_supported": False})

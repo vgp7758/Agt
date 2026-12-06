@@ -120,3 +120,16 @@
 - [上下文引擎 · 投影总览与前缀缓存三层优化](context-engine.md)
 - [cache_breakpoint · 结构性 miss 的错位对齐速判](../features/cache-tools.md)
 - [DeepSeek 缓存三铁律（system/tools 变化全断）](context-engine.md)
+## Strata 上游 PR 草案要点（原 docs 草案已删，2026-12-06 留档）
+
+原 `docs/strata-explicit-cache-breakpoint-pr.md`（未跟踪、唯一副本）按用户裁定删除，要点留档于此，供日后向 `Niko1221/Strata`（MIT）投稿时取用：
+
+**问题（实测 basalt-5060）**：Strata `--serve` 会话缓存以整条渲染 token 序列为会话状态（`conversations.best()` / SSD `ssd_best()` 的 `ssd_lcp` 逐 token LCP），checkpoint 按固定间隔 `--prompt-cache-every 16384` 打点、不知语义边界。agent 投影尾部含易变块（时间戳/动态状态/当前轮 steps）时命中被卡死：实测 prompt 258946→294494 而 cached_tokens 恒 48993，3 万+ 增量全部重新 prefill（640-740 tok/s ≈ 45s/次）。
+
+**协议（复用 OpenAI 官方字段）**：请求级 `prompt_cache_options:{"mode":"explicit"}` + 内容块级 `{"type":"text","text":"...","prompt_cache_breakpoint":{"mode":"explicit"}}`；语义=该块及之前为可复用前缀。Strata 只需实现内容块级标记。兼容性实测：Strata 0.1.66 对带标记请求均 HTTP 200 静默忽略——客户端先上线标记、服务端 PR 落地后自动生效（渐进增强零破坏）。
+
+**服务端改造点（src/program/generate.cpp）**：① 解析阶段收集带标记块、记录渲染 token 偏移（标记块不参与 chat template；多断点取最后一个）；② 带断点请求在断点偏移处强制打 pinned checkpoint，参与 `conversations.best()` 匹配且不随尾部失效；③ LCP 匹配前把候选与 prompt 各截断到自身断点再比（易变尾部不再影响命中）；④ 可选：usage 回报 cached_tokens。边界：断点偏移超 max_context 或前缀 < `--ssd-park-min-tokens` 则忽略按现状。
+
+**验证**：单元层确认渲染 token 不含标记文本；集成层同会话连发 6 步、每步尾部注入不同 reminder——改前 cached 恒定、改后应 ≈ prompt_tokens - 易变尾部；回归 `--prompt-cache-every`/SSD park LRU/图片路径不变。
+
+

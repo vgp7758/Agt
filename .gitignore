@@ -87,3 +87,8 @@ bp/
 .agent/projects/.trash/
 # 第三方工具 WorkBuddy 的本地目录（会话/缓存，不入版本）
 .workbuddy/
+# 并行流临时测试产物（用户裁定 2026-12-06：ignore 不删；test/ 与 tests/ 各有已跟踪测试，
+# 不整目录 ignore——否则未来新增的正式测试会被 git status 隐藏）
+test/test_git_repo_dir.py
+tests/test_interrupt_mode.py
+tests/test_stop_bg_tasks.py

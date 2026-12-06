@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""test_cache_boundaries.py —— 缓存断点边界治理（施工牌 p_880e6833，2026-12-06）验证。
+"""test_cache_boundaries.py —— 缓存断点边界治理（施工牌 p_880e6833 + 2026-12-06 追加）验证。
 
-覆盖 6 类场景：
+覆盖 9 类场景：
   ① ltm 前移：默认装配清单 + multiagent 段序基准，ltm 都在 history 之前；
   ② hint 固化：投影收割 lazy callable → before_turn_hint，轮内投影与归档渲染逐字节一致；
-  ③ 3 断点落点：system / 上轮 user / 当前轮 user 三处，跳过 steps/tail；
+  ③ 断点落点（基础）：system / 上轮 user / 当前轮 user（steps 不足 2 条时回退）；
   ④ 预热语义：上一轮当前 user 断点 = 本轮上轮 user 断点（同一条消息同一字节）；
   ⑤ 旧档兼容：无 before_turn_hint 字段的 Turn / turn_end 事件 → 空串，行为不变；
-  ⑥ 幂等：重复装配不叠加断点标记。
+  ⑥ 幂等：重复装配不叠加断点标记；
+  ⑦ _walk_plan 端到端记录 history 段最后 user 索引；
+  ⑧ 倒数第二条 assistant 断点（轮内滚动稳定锚，末条被动态注入不打）；
+  ⑨ 上轮 answer 断点（第 4 个，4 断点 = 官方上限；user+answer 相邻双锚）。
 
 运行：python test/test_cache_boundaries.py（仓库根执行）
 """
@@ -216,6 +219,86 @@ def main():
           f"hend={hend} uend={uend}")
     check("当前轮 user 索引指向当前问题", "当前问题" in str(wmsgs[uend - 1]["content"]),
           str(wmsgs[uend - 1]["content"])[:60])
+
+    print("== 8. 断点③ 落在 steps 区倒数第二条 assistant（2026-12-06 追加）==")
+    sm5 = mk_min_session()
+    # 模拟 steps 区 3 条 assistant（末条被动态注入、倒数第二条冷却稳定）
+    msgs5 = [
+        {"role": "system", "content": "人设+rules+ltm"},
+        {"role": "user", "content": "上轮user"},            # idx 1 = 上轮 user
+        {"role": "user", "content": "当前轮user"},          # idx 2 = 当前轮 user（uend=3）
+        {"role": "assistant", "content": None, "reasoning_content": "冷却1",
+         "tool_calls": [{"id": "c1"}]},                     # idx 3 = 倒数第三条
+        {"role": "tool", "content": "结果1"},               # idx 4
+        {"role": "assistant", "content": None, "reasoning_content": "冷却2-稳定锚",
+         "tool_calls": [{"id": "c2"}]},                     # idx 5 = 倒数第二条 ← 断点③
+        {"role": "tool", "content": "结果2"},               # idx 6
+        {"role": "assistant", "content": None, "reasoning_content": "末条-动态注入",
+         "tool_calls": [{"id": "c3"}]},                     # idx 7 = 末条（不稳定）
+        {"role": "tool", "content": "结果3"},               # idx 8
+    ]
+    sm5._cache_history_user_end_idx = 1
+    sm5._cache_user_end_idx = 3   # 当前轮 user 在 idx 2
+    sm5._apply_explicit_cache_breakpoints(msgs5)
+    check("断点③ 打在倒数第二条 assistant（idx5）", bp(msgs5[5]) == {"mode": "explicit"},
+          str(msgs5[5].get("content")))
+    check("末条 assistant（idx7）未打断点（动态注入点）", bp(msgs5[7]) is None,
+          str(msgs5[7].get("content")))
+    check("倒数第三条 assistant（idx3）未打断点", bp(msgs5[3]) is None)
+    check("当前轮 user（idx2）不再打断点（让位倒数第二条）", bp(msgs5[2]) is None)
+    check("倒数第二条 content 构造为空 text 块 + tool_calls 保留",
+          msgs5[5]["content"] == [{"type": "text", "text": "", "prompt_cache_breakpoint": {"mode": "explicit"}}]
+          and msgs5[5]["tool_calls"] == [{"id": "c2"}], str(msgs5[5].get("content")))
+    check("断点总数为 3（system / 上轮user / 倒数第二条assistant）",
+          sum(1 for m in msgs5 if bp(m)) == 3)
+    # 幂等：重复调用不叠加
+    sm5._apply_explicit_cache_breakpoints(msgs5)
+    check("重复调用：倒数第二条断点块数不变", len(msgs5[5]["content"]) == 1, str(msgs5[5]["content"]))
+    # s0/s1 回退：steps 区只有 1 条 assistant → 回退当前轮 user
+    sm6 = mk_min_session()
+    msgs6 = [
+        {"role": "system", "content": "人设"},
+        {"role": "user", "content": "当前轮user"},          # idx 1 = uend-1
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},  # idx 2 唯一 assistant
+    ]
+    sm6._cache_history_user_end_idx = -1
+    sm6._cache_user_end_idx = 2
+    sm6._apply_explicit_cache_breakpoints(msgs6)
+    check("steps 区 assistant < 2 回退当前轮 user", bp(msgs6[1]) == {"mode": "explicit"},
+          str(msgs6[1].get("content")))
+
+    print("== 9. 上轮 answer 断点（第 4 个，4 断点 = 官方上限）==")
+    sm7 = mk_min_session()
+    msgs7 = [
+        {"role": "system", "content": "人设+rules+ltm"},       # idx 0 = 断点①
+        {"role": "user", "content": "上轮user"},               # idx 1 = 断点②
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},  # 上轮 steps
+        {"role": "tool", "content": "上轮结果"},
+        {"role": "assistant", "content": "上轮answer完整文本", "reasoning_content": "末句"},  # idx 4 = 断点③
+        {"role": "user", "content": "当前轮user"},             # idx 5 = uend-1
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c2"}]},  # idx 6 = 倒数第三
+        {"role": "tool", "content": "结果1"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c3"}]},  # idx 8 = 倒数第二 = 断点④
+        {"role": "tool", "content": "结果2"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c4"}]},  # idx 10 = 末条（不打）
+    ]
+    sm7._cache_history_user_end_idx = 1
+    sm7._cache_history_answer_end_idx = 4
+    sm7._cache_user_end_idx = 6   # 当前轮 user 在 idx 5
+    sm7._apply_explicit_cache_breakpoints(msgs7)
+    check("断点① system 已标记", bp(msgs7[0]) == {"mode": "explicit"})
+    check("断点② 上轮 user 已标记", bp(msgs7[1]) == {"mode": "explicit"})
+    check("断点③ 上轮 answer 已标记", bp(msgs7[4]) == {"mode": "explicit"}, str(msgs7[4].get("content")))
+    check("断点④ 倒数第二条 assistant 已标记", bp(msgs7[8]) == {"mode": "explicit"})
+    check("上轮 steps assistant（content=None）未打断点", bp(msgs7[2]) is None)
+    check("末条 assistant（idx10）未打断点", bp(msgs7[10]) is None)
+    check("断点总数为 4（= 官方上限）", sum(1 for m in msgs7 if bp(m)) == 4,
+          str([i for i, m in enumerate(msgs7) if bp(m)]))
+    # 上轮 answer 跨轮逐字节一致（预热前提）——同一 Turn 的 answer 归档渲染
+    ans_turn = S.Turn(user_message="跨轮", answer="上轮答案全文")
+    ans_a = ans_turn.answer
+    ans_b = S.Turn(user_message="跨轮", answer="上轮答案全文").answer
+    check("上轮 answer 跨轮逐字节一致（预热前提）", ans_a == ans_b, f"{ans_a!r} vs {ans_b!r}")
 
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1

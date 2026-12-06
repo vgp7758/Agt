@@ -2989,6 +2989,7 @@ class Session:
         plan = self.assembly_plan or self._DEFAULT_ASSEMBLY_PLAN
         self._hist_marks = []               # history 子段标记（_render_tiered_history/_history_window_msgs 填充）
         self._cache_history_user_end_idx = -1   # 显式缓存断点②：history 段最后一条 user（上轮 user 稳定锚）
+        self._cache_history_answer_end_idx = -1  # 显式缓存断点③：history 段最后一条 answer（上轮 answer 稳定锚）
         run: list[dict] = []                # 系统信息 run 缓冲（各段 0/1 条消息）
         run_secs: list[tuple[str, list, str]] = []   # run 内各段 (段名, own msgs, meta)
         tail_frames: list = []              # 区3 图片桶（image_feed 帧 (data_url, ts)；2026-10-06 引入，
@@ -3102,6 +3103,16 @@ class Session:
                     for _hi in range(len(msgs) - 1, st - 1, -1):
                         if isinstance(msgs[_hi], dict) and msgs[_hi].get("role") == "user":
                             self._cache_history_user_end_idx = _hi
+                            break
+                    # 断点③（用户裁定 2026-12-06 追加）：history 段最后一条 answer（上轮 answer）——
+                    # role=assistant 且 content 为非空 str（steps 里的 assistant content=None，排除）。
+                    # 与上轮 user 组成相邻双锚，覆盖上一轮 user→steps→answer 的完整形态。
+                    self._cache_history_answer_end_idx = -1
+                    for _hi in range(len(msgs) - 1, st - 1, -1):
+                        _hm = msgs[_hi]
+                        if isinstance(_hm, dict) and _hm.get("role") == "assistant" \
+                                and isinstance(_hm.get("content"), str) and _hm["content"].strip():
+                            self._cache_history_answer_end_idx = _hi
                             break
                     subs = [(nm, st + off, mt) for (nm, off, mt) in (self._hist_marks or [])]
                     if not subs:
@@ -3346,16 +3357,19 @@ class Session:
         """显式提示词缓存（OpenAI GPT-5.6+，2026-12-06 用户提案）：在【稳定段】末尾的
         消息上打 prompt_cache_breakpoint，使该处及之前的内容成为可复用前缀。
 
-        选点纪律（2026-12-06 用户裁定·缓存断点边界治理，3 个断点 ≤ 官方 4 个上限）：
-          · 断点① = 第一条 system 消息末尾（人设+rules+ltm+system ledger；byte-stable 前缀）；
-          · 断点② = 上轮 user（history 段最后一条 user，_cache_history_user_end_idx）——
-            跨轮稳定锚：上一轮它作为「当前轮 user」打过断点③，本轮平移进 history 后是同一条
-            消息同一字节（hint 已固化），网关天然已缓存该前缀 → 本轮 s0 直接命中（预热语义，
-            无需额外预热请求）；
-          · 断点③ = 当前轮 user（uend-1，uend 是 user append 后的 len，故 uend-1 就是当前轮
-            user 本身——修正旧注释「user 之前的最后一条」的 Bug①）——为【下一轮的上轮 user】
-            预热：下一轮它平移进 history 成为断点②，两轮在同一条消息同一位置打标记，字节一致。
-          · 跳过 steps / tail / recent_file（每轮必变，打了也不会命中，白烧写入费）。
+         选点纪律（2026-12-06 用户裁定·缓存断点边界治理，4 个断点 = 官方上限）：
+           · 断点① = 第一条 system 消息末尾（人设+rules+ltm+system ledger；byte-stable 前缀）；
+           · 断点② = 上轮 user（history 段最后一条 user，_cache_history_user_end_idx）——
+             跨轮稳定锚：上一轮它作为「当前轮 user」打过断点，本轮平移进 history 后是同一条
+             消息同一字节（hint 已固化），网关天然已缓存该前缀 → 本轮 s0 直接命中（预热语义）；
+           · 断点③ = 上轮 answer（history 段最后一条 answer，_cache_history_answer_end_idx）——
+             与上轮 user 组成相邻双锚，覆盖上一轮 user→steps→answer 的完整形态（用户裁定
+             2026-12-06：user 和 answer 各一个断点）；实测跨步逐字节一致；
+           · 断点④ = steps 区【倒数第二条 assistant】——轮内滚动稳定锚：末条 assistant 被 tail
+             bucket 注入动态状态（当前时间/团队看板）→ 每步必变，倒数第二条已冷却（动态注入点
+             转移到末条），实测跨步逐字节一致（8/8）→ 打在它上面每步都能命中，且比当前轮 user
+             更靠后（多缓存 steps 区一条 assistant+tool）。s0/s1（steps 区 assistant < 2）回退当前轮 user。
+           · 跳过末条 assistant / tail / recent_file（每步必变，打了也不会命中，白烧写入费）。
         仅在 llm.prompt_cache_mode=="explicit" 或 llm.prompt_cache_breakpoints==True 时介入；
         content 为 str 的转成单 text 内容块数组
         （OpenAI 显式断点必须挂在内容块上，不是 message 上）；已是 list 的直接在末块加标记；
@@ -3371,7 +3385,7 @@ class Session:
         if not (_explicit or _mark_only):
             return
         _BP = {"mode": "explicit"}
-        # 候选消息索引（按位置升序、去重）：① system ② 上轮 user ③ 当前轮 user
+        # 候选消息索引（按位置升序、去重）：① system ② 上轮 user ③ 上轮 answer ④ 倒数第二条 assistant
         candidates = []
         for i, m in enumerate(msgs):
             if isinstance(m, dict) and m.get("role") == "system":
@@ -3380,9 +3394,24 @@ class Session:
         hidx = getattr(self, "_cache_history_user_end_idx", -1)
         if 0 <= hidx < len(msgs):
             candidates.append(hidx)
+        aidx = getattr(self, "_cache_history_answer_end_idx", -1)
+        if 0 <= aidx < len(msgs):
+            candidates.append(aidx)
         uend = getattr(self, "_cache_user_end_idx", -1)
+        j = -1
+        prev_asst_j = -1   # 倒数第二条 assistant 索引（content=None，需构造空 text 块承载断点）
         if uend > 0:
-            j = min(uend, len(msgs)) - 1   # 当前轮 user 本身（uend 是 append 后的 len）
+            # steps 区（当前轮 user 之后）的 assistant 索引——倒数第二条是冷却态稳定锚
+            asst_idxs = [i for i in range(min(uend, len(msgs)), len(msgs))
+                         if isinstance(msgs[i], dict) and msgs[i].get("role") == "assistant"]
+            if len(asst_idxs) >= 2:
+                j = prev_asst_j = asst_idxs[-2]   # 倒数第二条 assistant（末条被 tail 动态注入，不稳定）
+            else:
+                # 回退：当前轮 user（仅当 uend-1 确实是 user——轮末 _current=None 时 steps 区为空、
+                # uend=len(msgs)，末条是 tool/system，不能误打断点）
+                _cand = min(uend, len(msgs)) - 1
+                if _cand >= 0 and isinstance(msgs[_cand], dict) and msgs[_cand].get("role") == "user":
+                    j = _cand
             if j >= 0:
                 candidates.append(j)
         candidates = sorted(set(candidates))
@@ -3392,6 +3421,13 @@ class Session:
                 continue
             c = m.get("content")
             if not c:
+                # assistant(tool_calls) 的 content=None：构造空 text 块承载断点标记
+                # （OpenAI 允许 assistant content 数组与 tool_calls 共存；空 text 块不进 prompt token）
+                if idx == prev_asst_j and m.get("role") == "assistant" and m.get("tool_calls"):
+                    m2 = dict(m)
+                    m2["content"] = [{"type": "text", "text": "", "prompt_cache_breakpoint": dict(_BP)}]
+                    msgs[idx] = m2
+                    _LOG.info("显式缓存断点：消息#%d（assistant·倒数第二条）已标记 prompt_cache_breakpoint", idx)
                 continue
             if isinstance(c, list) and c and isinstance(c[-1], dict) and c[-1].get("prompt_cache_breakpoint"):
                 continue   # 幂等

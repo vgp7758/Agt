@@ -134,6 +134,57 @@ def main():
     check("旧格式 meta 指纹与新当前指纹兼容",
           S2._fp_matches("basalt|True|400000", oss._profile_fingerprint()))
 
+    print("== 8. 指纹×模型系数表（observe 写入 + est 修正 + 回退）==")
+    # A 模型跑过 observe → 表里有 A 自己的 cpt
+    s8 = mk_session(tmp / "r8", FakeLLM("model-a", win=1000000), n_turns=3)
+    msgs8 = [{"role": "user", "content": "x" * 1000}]
+    s8.observe_llm_usage(msgs8, {"prompt_tokens": 250, "completion_tokens": 5,
+                                 "total_tokens": 255})
+    cpt_a = s8._fp_ratio_get()
+    check("observe 后系数表有当前模型记录", cpt_a is not None and 1.0 <= cpt_a <= 8.0, str(cpt_a))
+
+    # est 修正：有 own_cpt → 增量换算用当前模型 cpt
+    shape8 = {"tier_boundaries": [0, 1], "fold_count": 0,
+              "est_tokens": 5000, "est_chars": 20000}
+    chars8 = s8._shape_chars_now([0, 1], 0)
+    est8, mode8 = s8._est_shape_tokens(shape8)
+    expect8 = int(5000 + (chars8 - 20000) / cpt_a)
+    check("est 用当前模型 cpt 修正（anchor）", est8 == expect8 and mode8 == "anchor",
+          f"{est8} vs {expect8} (mode={mode8})")
+
+    # 同指纹不同名模型 B 无记录 → 回退源锚点比率 lc/lt
+    s8b = mk_session(tmp / "r8b", FakeLLM("model-b", win=1000000), n_turns=3)
+    est_b, mode_b = s8b._est_shape_tokens(shape8)
+    cpt_anchor = max(1.0, min(8.0, 20000 / 5000))
+    chars_b = s8b._shape_chars_now([0, 1], 0)
+    expect_b = int(5000 + (chars_b - 20000) / cpt_anchor)
+    check("无本模型记录回退锚点比率", est_b == expect_b and mode_b == "anchor",
+          f"{est_b} vs {expect_b}")
+
+    # B 也跑过 observe → B 用自己的 cpt（不再回退 A 的锚点）
+    s8b.observe_llm_usage(msgs8, {"prompt_tokens": 400, "completion_tokens": 5,
+                                  "total_tokens": 405})
+    cpt_b = s8b._fp_ratio_get()
+    check("B 跑轮后用自己的 cpt", cpt_b is not None and abs(cpt_b - cpt_a) > 1e-9,
+          f"A={cpt_a} B={cpt_b}")
+
+    print("== 9. 跨 provider 复用 + 系数表联动 ==")
+    # A 有建档，B 无建档但同指纹 → 复用；B 跑过 observe 后 est 用 B 的 cpt
+    # （复用发生在【同一 session_dir】的 sibling 扫描——A/B 须共享目录，模拟同会话切模型）
+    r9 = tmp / "r9"
+    s9 = mk_session(r9, FakeLLM("prov-a9", win=1000000), n_turns=5)
+    fp9 = s9._profile_fingerprint()
+    write_shape(str(r9 / "sess"), "prov-a9", fp9, fc=2, bs=[0, 1], est_tokens=8000, est_chars=30000)
+    s9b = mk_session(r9, FakeLLM("prov-b9", win=1000000), n_turns=5)   # 同 session_dir
+    got9 = s9b._decide_switch_shape("prov-b9")
+    check("B 无建档 → 复用 A 的同参建档", got9 is not None and got9.get("provider") == "prov-a9",
+          str(got9)[:60] if got9 else "None")
+    s9b.observe_llm_usage(msgs8, {"prompt_tokens": 300, "completion_tokens": 5,
+                                  "total_tokens": 305})
+    got9b = s9b._decide_switch_shape("prov-b9")
+    check("B 跑轮后仍复用（系数表不阻断 adopt）", got9b is not None,
+          str(got9b)[:60] if got9b else "None")
+
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1
 

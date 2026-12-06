@@ -1321,6 +1321,60 @@ class Session:
         pfx = self._rsn_prefix()
         return f"{pfx}-t{turn_idx}" if pfx else ""
 
+    # ========== 指纹×模型 token/char 系数表（用户裁定 2026-12-06）==========
+    # 指纹去名后同参不同名模型共享档位建档（_find_sibling_shape）——但 est 超窗预判的增量
+    # 换算 cpt 原本取【源模型】建档锚点的 lc/lt，跨模型复用时 tokenizer 比率不同会失准。
+    # 本表按 (指纹, 模型) 存各模型自己的实测 chars/token（observe_llm_usage 校准值），
+    # 预判时优先用当前模型的 cpt 修正增量换算精度（存量仍用源模型实测锚，避免字符近似偏差）。
+
+    def _fp_ratio_conn(self):
+        """fp_ratio 表连接（复用 render_chars.db，与 reasoning/toollog 同库）。建表失败 → None。"""
+        conn = self._rsn_db()
+        if conn is not None:
+            try:
+                conn.execute("CREATE TABLE IF NOT EXISTS fp_ratio"
+                             "(fp TEXT, model TEXT, cpt REAL, ts INTEGER, PRIMARY KEY(fp, model))")
+            except Exception:
+                pass
+        return conn
+
+    def _fp_ratio_put(self, cpt: float) -> bool:
+        """记录当前 (指纹, 模型) 的实测 chars/token（observe 校准后调用）。失败静默。"""
+        conn = self._fp_ratio_conn()
+        if conn is None:
+            return False
+        fp = self._profile_fingerprint()
+        model = getattr(self.llm, "model_name", "") or ""
+        if not fp or not model:
+            return False
+        try:
+            conn.execute("INSERT OR REPLACE INTO fp_ratio(fp, model, cpt, ts) VALUES(?,?,?,?)",
+                         (fp, model, float(cpt), int(time.time())))
+            conn.commit()
+            return True
+        except Exception:
+            return False
+
+    def _fp_ratio_get(self):
+        """查当前 (指纹, 模型) 的实测 cpt；无/异常 → None（调用方回退锚点或全局比率）。"""
+        conn = self._fp_ratio_conn()
+        if conn is None:
+            return None
+        fp = self._profile_fingerprint()
+        model = getattr(self.llm, "model_name", "") or ""
+        if not fp or not model:
+            return None
+        try:
+            row = conn.execute("SELECT cpt FROM fp_ratio WHERE fp=? AND model=?",
+                               (fp, model)).fetchone()
+            if row and row[0]:
+                r = float(row[0])
+                if 1.0 <= r <= 8.0:
+                    return r
+        except Exception:
+            pass
+        return None
+
     def _turn_end_event(self, turn: "Turn", **extra) -> dict:
         """构造 turn_end 事件：answer_reasoning 入表成功则剥离 + arsn 标记，失败保留原文。
          调用方需先把 turn append 进 self.turns（键里的 turn_idx 取自 len(turns)-1）。
@@ -2831,10 +2885,14 @@ class Session:
         chars_now = self._shape_chars_now(bs, fc)
         lt = int(shape.get("est_tokens") or 0)
         lc = int(shape.get("est_chars") or 0)
+        # 当前模型自己的实测 cpt（指纹×模型系数表，用户裁定 2026-12-06）：跨 provider 同参
+        # 建档复用时，增量换算优先用当前模型比率（tokenizer 不同 → 源模型的 lc/lt 失准）；
+        # 无记录回退源模型锚点比率（现状行为）。
+        own_cpt = self._fp_ratio_get()
         if lt > 0 and lc > 0:
-            cpt = max(1.0, min(8.0, lc / lt))   # 该模型实测比率
+            cpt = own_cpt or max(1.0, min(8.0, lc / lt))   # 当前模型实测 > 源模型锚点
             return max(0, int(lt + (chars_now - lc) / cpt)), "anchor"
-        return int(chars_now / max(1.0, float(getattr(self, "_chars_per_token", 4) or 4))), "chars"
+        return int(chars_now / max(1.0, own_cpt or float(getattr(self, "_chars_per_token", 4) or 4))), "chars"
 
     def _decide_switch_shape(self, name: str) -> Optional[dict]:
         """切到 provider name 的档位形态决策（Agent._on_model_switch 与 load 异 provider 启动
@@ -4567,6 +4625,12 @@ class Session:
         if prompt > 0 and chars > 0:   # 校准用 prompt：chars 对应的正是输入侧
             ratio = min(max(chars / prompt, 1.0), 8.0)
             self._chars_per_token = round(0.5 * self._chars_per_token + 0.5 * ratio, 3)
+            # 指纹×模型系数表（用户裁定 2026-12-06）：各模型自己的实测 cpt 独立存档——
+            # 跨 provider 同参建档复用时 est 预判用当前模型的比率修正增量换算（_est_shape_tokens）
+            try:
+                self._fp_ratio_put(self._chars_per_token)
+            except Exception:
+                pass
         panic = self.panic_window or win   # 三层链（2026-11-10）：settings 显式 > 卡片 > 卡片窗口×2
         # 触发判定（用户裁定 2026-08-29）：实测 prompt_tokens 刨除 recent-file 估算后仍超 win 才算 over——
         # rf 是轮内易变项（同文件后写覆盖、归档即消失），它的体积不该推动下轮的历史压缩（毕业不可逆）。

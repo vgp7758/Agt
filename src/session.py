@@ -3415,6 +3415,8 @@ class Session:
             if j >= 0:
                 candidates.append(j)
         candidates = sorted(set(candidates))
+        _marked: list[str] = []   # 本次实际标记的落点汇总（循环外一条日志，用户裁定 2026-12-06：
+                                  # 4 条分打刷屏）
         for idx in candidates:
             m = msgs[idx]
             if not isinstance(m, dict):
@@ -3427,7 +3429,7 @@ class Session:
                     m2 = dict(m)
                     m2["content"] = [{"type": "text", "text": "", "prompt_cache_breakpoint": dict(_BP)}]
                     msgs[idx] = m2
-                    _LOG.info("显式缓存断点：消息#%d（assistant·倒数第二条）已标记 prompt_cache_breakpoint", idx)
+                    _marked.append(f"#{idx}(assistant·倒数第二条)")
                 continue
             if isinstance(c, list) and c and isinstance(c[-1], dict) and c[-1].get("prompt_cache_breakpoint"):
                 continue   # 幂等
@@ -3441,7 +3443,9 @@ class Session:
             else:
                 continue
             msgs[idx] = m2
-            _LOG.info("显式缓存断点：消息#%d（%s）已标记 prompt_cache_breakpoint", idx, m.get("role"))
+            _marked.append(f"#{idx}({m.get('role')})")
+        if _marked:
+            _LOG.info("显式缓存断点：已标记 %d 处 %s", len(_marked), " ".join(_marked))
 
     # ========== 分档上下文投影（max_effective_context_window 启用）==========
     def _collect_ambient(self, blocks: list, provider, *args):

@@ -962,11 +962,11 @@ decide 强制重算 / _chat_msgs 顺序）。
 
 **为什么不能无脑重刷**：同模型重启必须延续端点缓存——账本（last_text 快照）随存档持久化，重启后新渲染 == last_text → 前缀逐字节一致 → 缓存 TTL 内命中（508 轮专门做的持久化优化的前提；无脑全刷会退回 t506 式 12.7% 命中的事故）。所以用**指纹分流**：
 
-- **指纹**（session.py `_profile_fingerprint()`）：`模型名|vision位|有效上下文窗口` 三元拼接——投影形态的全部决定项（vision 门控图片投影 / per-provider 窗口与衰减）。
+- **指纹**（session.py `_profile_fingerprint()`）：~~`模型名|vision位|有效上下文窗口` 三元拼接~~ → **2026-12-06 起只由投影参数构成 `vision位|有效上下文窗口`（模型名已去，见下方后记）**——指纹只回答「投影行为是否相同」，与卡片叫啥无关；构成项即投影形态的全部决定项（vision 门控图片投影 / per-provider 窗口与衰减）。
 - **save**：`profile_fp` 落 meta.json 顶层（与 system_ledger 同层，绕开 extra_state 全量替换——账本的落盘姿势）。
-- **load**（session.py 存档恢复处）：对比存档指纹 vs 当前指纹：
+- **load**（session.py 存档恢复处）：对比存档指纹 vs 当前指纹——比对统一走 `_fp_matches`（右对齐比末段：旧三段指纹与新两元指纹**末两段相同即同 profile**，升级不白刷账本）：
   - **不一致**（重启期间换过模型/能力位/窗口变）→ 账本置 dirty，下次投影归一化收敛；冻结渲染/施工缓冲/段统计本就是内存态、重启后为空 → 首次投影自动按新 profile 全量重算。**首次请求即当前 profile 全量定型**。
-  - **一致**（同模型重启）→ 账本延续，byte-stable → 缓存命中 ✓。
+  - **一致**（同 profile 重启）→ 账本延续，byte-stable → 缓存命中 ✓。
   - 旧存档无 `profile_fp` 键 → 保守延续，不误伤存量会话。
 
 **重启后各惰性态归宿**（全链核查）：`_frozen_renders` / `_constr_buf|_stream` / `_proj_stats` 均为内存态，重启自动空 → 首次投影免决策重算；**账本是唯一随存档恢复的惰性态** → 唯一需要指纹决策的。`invalidate_projection` docstring 同步补了重启路径的交叉引用。
@@ -974,6 +974,27 @@ decide 强制重算 / _chat_msgs 顺序）。
 **验证**：五场景全绿——save 落盘指纹 / 同 profile 重启账本延续 / 模型·vision 位变 dirty / 窗口变 dirty / 旧存档无指纹不误伤。`/restart` 一次生效。
 
 **语义总结**：「投影形态 = 当前 profile 的完整重定型」三时机齐备——手动切模型（无条件重刷，commit ce8ed57）/ 重启异 profile（指纹分流重刷，本节）/ 重启同 profile（延续缓存命中，不浪费）。
+
+### 后记：指纹去名 + 跨 provider 同参建档复用（2026-12-06，用户裁定，commit 428fc38）
+
+**用户裁定原话**：「我觉得可以把模型名称可以去掉，只要各参数相同就可以认为指纹相同，这样参数相同只有名称不同的模型就不用算好几份了」——多个卡片指向同一后端/同窗口时投影行为本来就一致，不该各算一份**档位建档**（`tier_<provider>.json` 里含 sos 边界、est 锚点——各算一份意味着换一次卡片白跑一遍归档探测，且两份的 SOS 覆盖轮次还会不一样）。
+
+**改动（四处消费点全同步）**：
+
+| # | 位置 | 改动 |
+|---|---|---|
+| ① | `Session._profile_fingerprint()` | 三元 `name\|vision\|window` → **两元 `vision\|window`**（纯投影参数）；docstring 写明「指纹只回答『投影行为是否相同』，与卡片叫啥无关」 |
+| ② | `Session._fp_matches(fp, now)` | **新增**兼容比对——右对齐比末段：旧存档 `name\|vision\|window` 与新档 `vision\|window` 末两段相同即匹配（升级/重启不白刷账本、不白丢建档） |
+| ③ | `Session._decide_switch_shape(name)` | 当前 provider 无建档或指纹不符时**扫 sibling `tier_*.json`** 找指纹匹配的兄弟建档直接采用（日志「跨 provider 同参建档采用」）——不必重算；过滤三条：跳过**同名**、跳过**源 provider 曾超窗拒收**的（形态不可信）、est 仍按当前窗口重算校验（超窗照拒） |
+| ④ | `agent._on_model_switch` | `old_fp` 内联合成同步去掉 `prev_name`——旧 provider flush 落盘的建档写的就是两元指纹，与 Session 侧口径一致 |
+
+**est 锚点随建档走（有意为之）**：复用兄弟建档会连带源模型的实测 token/字符比率——只影响 adopt 前的窗口预判精度（真超窗由请求层 `_window_exceeded` 兜底并记名强制重算），目标模型跑过一轮后锚点按自己的实测刷新覆盖。
+
+**与前端两块无关**：WebUI 切卡片仍走「手动切模型 → 无条件全量重刷」（`invalidate_projection`，本节上文）——去名省的是**档位建档**的重复计算，不改变切模型必然重定型这条语义。
+
+**验证**：新增 `test/test_profile_fp_share.py` **14/14**（指纹形态不含模型名 / `_fp_matches` 旧格式兼容 / 跨 provider 复用 / 参数不同不复用 / 源超窗拒收不复用 / est 超窗仍拒 / meta 旧格式指纹 load 不置 dirty）；回归 `test/test_tier_shape_split.py` **11 passed**——顺带修掉一处**陈旧断言**（原断言捕获 `_emit("已采用")`，但 2026-11-12 起该路径改走 `_LOG.info`，改 caplog 断言）；recalc 分支用例改用**不同窗口**的 provider 才能验证「重算」路径（同参的现在会被复用——这正是新语义）。py_diag 无诊断。
+
+**关联**：建档文件仍是 per-provider，只是**查找范围扩到同指纹兄弟**——对断点诊断的影响（切同参卡片不再换 SOS 覆盖轮次）见 [显式缓存断点 · SOS 摘要覆盖轮次倒退诊断](explicit-cache-breakpoints.md)。
 
 ## recent-file 跟屁虫快照：注入三版演进 + rf 免疫收拢单源 + 源头收缩（2026-08-29，dd7fd81 + 39e7115 + 348adfc + 983c417 + 22eaa04）
 

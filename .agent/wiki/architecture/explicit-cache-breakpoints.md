@@ -1,24 +1,27 @@
-# 显式缓存断点（prompt_cache_breakpoint）· 选点纪律与轮边界漂移治理（2026-12，A/B/C 已施工）
+# 显式缓存断点（prompt_cache_breakpoint）· 选点纪律与轮边界漂移治理（2026-12，A/B/C 施工 + 4 断点定稿）
 
 > 2026-12 缓存低命中排查轮沉淀。断点本身是 provider 侧概念（网关按位置连续匹配前缀），本页记录「打在哪 / 什么时候打」两条纪律，以及本轮实证推翻的旧假设。投影装配语义见 [上下文引擎](context-engine.md)，诊断工具见 [cache_breakpoint](../features/cache-tools.md)。
-> **2026-12-06 施工收官**：施工牌 p_880e6833 落地 A（ltm 前移）+ B（hint 固化）+ C（3 断点/预热语义），本页下方「三层修复方案」已更新为落地对照。
+> **2026-12-06 施工收官**：施工牌 p_880e6833 落地 A（ltm 前移）+ B（hint 固化）+ C（断点预置/预热语义）；同日二轮按用户裁定把断点方案从 3 个定稿为 **4 个（= 官方上限）**——新增「上轮 answer」+「倒数第二条 assistant」两锚，commit `50900ac`。下方「三层修复方案」已更新为落地对照。
 
 ## 机制与触发（2026-12-06 引入）
 
 - `src/llm_client.py` L737-745：两种触发——① `llm.prompt_cache_mode == "explicit"`（OpenAI GPT-5.6+ 官方完整显式缓存）；② `llm.prompt_cache_breakpoints == True`（**只打标记**模式，basalt/Strata 等待支持 options 的 provider 铺路：标记当前被忽略，PR 落地后按语义边界识别，渐进增强零破坏）。**只发开关不打卡不生效**。
-- `src/session.py` `_apply_explicit_cache_breakpoints`（装配出口调用）：在选中消息的**内容块**上挂 `{"mode": "explicit"}` 的 `prompt_cache_breakpoint`（content 为 str 时先转成单 text 块数组；已是 list 则挂末块）；幂等跳过已标记消息；**最多 3 个断点**（官方上限 4，留 1 余量）。
+- `src/session.py` `_apply_explicit_cache_breakpoints`（装配出口调用）：在选中消息的**内容块**上挂 `{"mode": "explicit"}` 的 `prompt_cache_breakpoint`（content 为 str 时先转成单 text 块数组；已是 list 则挂末块）；幂等跳过已标记消息；**最多 4 个断点**（= 官方上限，二轮从 3 个上调）。
 
-## 当前选点（施工后·3 断点）
+## 当前选点（2026-12-06 二轮定稿·4 断点 = 官方上限）
 
 | 断点 | 落点 | 语义 |
 |---|---|---|
 | ① | 第一条 system 末尾 | 人设 + rules + ltm + system ledger，byte-stable / append 前缀 |
-| ② | **上轮 user**（history 段最后一条 user，`_cache_history_user_end_idx`） | 跨轮稳定锚——上一轮它作为「当前轮 user」打过断点③，本轮平移进 history 后**同一条消息同一字节**，网关天然已缓存该前缀 → 本轮 s0 直接命中 |
-| ③ | **当前轮 user**（`uend-1`，uend 是 user 段 append 后的 len） | 为**下一轮的上轮 user** 预热：下一轮它平移进 history 成为断点② |
+| ② | **上轮 user**（history 段最后一条 user，`_cache_history_user_end_idx`） | 跨轮稳定锚——上一轮它作为「当前轮 user」打过断点，本轮平移进 history 后**同一条消息同一字节**（hint 已固化），网关天然已缓存该前缀 → 本轮 s0 直接命中（预热语义） |
+| ③ | **上轮 answer**（history 段最后一条 answer，`_cache_history_answer_end_idx`） | 与上轮 user 组成**相邻双锚**，覆盖上一轮 user→steps→answer 完整形态（用户裁定：user 和 answer 各一个断点）；role=assistant 且 content 为非空 str（steps 里 content=None 的 assistant 排除）；实测跨步逐字节一致 |
+| ④ | **倒数第二条 assistant**（steps 区 `asst_idxs[-2]`） | 轮内滚动稳定锚：末条 assistant 被 tail bucket 注入动态状态（当前时间/团队看板）→ 不稳定；倒数第二条已冷却、实测 8/8 跨步一致 |
 
-**Bug① 已修**：旧实现 `j = min(uend, len(msgs)) - 1` 的注释写「user 之前的最后一条」，但 `user_end_idx` 是 user 段**之后**的边界，减 1 正落在 user 上——注释与落点不符。施工后转正为断点③「当前轮 user」，并明确其预热语义（不再是「跳过 user」的意外违反）。
+**Bug① 已修**：旧实现 `j = min(uend, len(msgs)) - 1` 的注释写「user 之前的最后一条」，但 `user_end_idx` 是 user 段**之后**的边界，减 1 正落在 user 上——注释与落点不符。施工后转正为断点②「上轮 user」的预热语义（不再是「跳过 user」的意外违反）。
 
-**预热洞察落地（用户裁定）**：断点移动的那次请求才带新断点**已经晚了**——网关本次不知道新位置。方案不是额外发请求，而是**每轮都打 3 个断点**：上一轮的断点③（当时的当前 user）= 这一轮的断点②（上轮 user），同一条消息同一字节，网关天然已缓存该前缀 → 本轮 s0 直接命中，无需额外预热请求。
+**预热洞察落地（用户裁定）**：断点移动的那次请求才带新断点**已经晚了**——网关本次不知道新位置。方案不是额外发请求，而是**每轮都打全部 4 个断点**：上一轮的「当前轮 user / answer」= 这一轮的「上轮 user / answer」，同一条消息同一字节，网关天然已缓存该前缀 → 本轮 s0 直接命中，无需额外预热请求。
+
+**二轮演进（用户裁定 2026-12-06）**：初版 3 断点（system / 上轮 user / 当前轮 user）→ 用户要求「最后一个断点落在倒数第二条 assistant」→ 中间态 3 断点（system / 上轮 user / 倒数第二条 assistant）→ 再追加「上轮 answer」成终版 **4 断点**（用满官方上限）。新增字段 `_cache_history_answer_end_idx`（`_walk_plan` 计算），`_apply_explicit_cache_breakpoints` 候选集改为 system / 上轮 user / 上轮 answer / 倒数第二条 assistant，去重排序 + 幂等。详见下方「二轮定稿」节。
 
 ## 为什么不打在末条 assistant —— 动态注入点实证（2026-12，用户质疑）
 
@@ -36,22 +39,24 @@
 | 新末条 `[300] assistant`（s3） | — | reasoning 14076 字，head=`当前状态：[当前时间] 12:27:09 Sunday…` | 动态转移 |
 | `[299] tool` | 6491 字 | 4469 字 | ❌ tail reminder 并入末条 content |
 
-**根因**：tail bucket 的动态状态（当前时间 / 团队看板 / 后台任务等）经 `_apply_reasoning_bucket`（src/session.py L3195，`tail_mode=reasoning`）注入到**最后一条 assistant** 的 `reasoning_content` 前缀（`"当前状态：{result}\n"+原文`）。每多一步注入点就后移一条：上一步末条 assistant 失去注入、内容变化，新末条获得注入、内容也变化。末条 tool 同理（tail reminder 并进末条 content 数组）。这正是选点纪律「跳过 tail」的原因。
+**根因**：tail bucket 的动态状态（当前时间 / 团队看板 / 后台任务等）经 `_apply_reasoning_bucket`（src/session.py L3195，`tail_mode=reasoning`）注入到**最后一条 assistant** 的 `reasoning_content` 前缀（`"当前状态：{result}\n"+原文`）。每多一步注入点就后移一条：上一步末条 assistant 失去注入、内容变化，新末条获得注入、内容也变化。末条 tool 同理（tail reminder 并进末条 content 数组）。这正是选点纪律「跳过 tail / 只打倒数第二条 assistant」的原因。
 
 **三类候选的跨轮稳定性对照**：
 
-- **当前轮 user = 跨轮稳定锚**：本轮的「当前轮 user」下一轮平移成「上轮 user」。B 修复（hint 固化进 `Turn.before_turn_hint`）后两者逐字节一致 → 形成预热链：**上轮断点③ = 本轮断点②**，同一条消息同一字节，网关天然已缓存。
+- **user / answer（history 段尾部）= 跨轮稳定锚**：本轮 user 下一轮平移成「上轮 user」（断点②），本轮 answer 平移成「上轮 answer」（断点③）。B 修复（hint 固化进 `Turn.before_turn_hint`）后逐字节一致 → 预热链：上一轮的 user/answer = 本轮的断点②/③，同一条消息同一字节，网关天然已缓存。
+- **倒数第二条 assistant = 轮内滚动稳定锚**：末条被 tail 注入每步变，倒数第二条已冷却、8/8 跨步一致 → 断点④。
 - **末条 assistant / tool = 每步漂移**：永远追不上，打了必断。
 - **steps 区 tool results = 轮内 append-only 稳定，跨轮必断**：轮边界时整段进历史重渲染（reasoning 瘦身 + rcap 截断）。
 
-**用户直觉辨析**：「打更靠后的 assistant 命中更长前缀」在**轮内**成立（steps append-only），但那个收益 provider 的自动前缀缓存已经吃到（s2 起 96–99%）；显式断点真正要解决的是**轮边界 s0 的崩塌**，而那只能靠跨轮稳定的 user 锚——所以落点是对的。
+**用户直觉辨析**：「打更靠后的 assistant 命中更长前缀」在**轮内**成立（steps append-only），但那个收益 provider 的自动前缀缓存已经吃到（s2 起 96–99%）；显式断点真正要解决的是**轮边界 s0 的崩塌**，而那只能靠跨轮稳定的 user/answer 锚——所以落点是对的。
 
-**口诀**：
+**口诀（二轮定稿）**：
 ```
-断点① system          ← 恒定
-断点② 上轮 user        ← 跨轮稳定锚（本轮 s0 命中点）
-断点③ 当前轮 user      ← 为下一轮断点②预热（不是因为"靠后"，而是"跨轮不变"）
-末条 assistant/tool   ← 动态注入点，每步变，绝不能打
+断点① system              ← 恒定
+断点② 上轮 user            ← 跨轮稳定锚（本轮 s0 命中点）
+断点③ 上轮 answer          ← 与上轮 user 相邻双锚，覆盖上一轮完整形态
+断点④ 倒数第二条 assistant  ← 轮内滚动稳定锚（末条被 tail 注入，倒数第二条已冷却）
+末条 assistant/tool       ← 动态注入点，每步变，绝不能打
 ```
 
 ## 轮边界实证：8 个边界逐字节比对（2026-12 排查轮）
@@ -86,7 +91,7 @@
 用户原文要点：在「断点会移动」的那一次请求里再带上移动后的断点**已经晚了**——本次请求的断点移动，网关要到下一轮才能吃到缓存，本次请求网关并不知道断点已移动。
 
 - **正确姿势**：对会发生断点移动的请求，先按**原形态**发一次请求（把断点固化进网关），再正式应用新的投影形态。
-- **落地方案（比额外发请求更优）**：每轮打 3 个断点，用「上一轮当前 user = 本轮上轮 user」的天然同一条消息完成预热（见「当前选点」节）。
+- **落地方案（比额外发请求更优）**：每轮打 4 个断点，用「上一轮 user/answer = 本轮上轮 user/answer」的天然同一条消息完成预热（见「当前选点」节）。
 
 ## 三层修复方案 → 落地对照（施工牌 p_880e6833，2026-12-06 收官）
 
@@ -94,9 +99,21 @@
 |---|---|---|
 | **A. ltm 前移** | 装配清单改 `system → rules → ltm → history → user_message → …`（ltm 移到 history 之前） | `session._DEFAULT_ASSEMBLY_PLAN` + `multiagent._ASSEMBLY_SEG_ORDER` 同步；失效只在「写记忆」时发生 |
 | **B. hint 稳定化** | `Turn` 新增 `before_turn_hint` 字段，投影收割后固化并落 `turn_end` 事件；`_user_content` 对历史轮同款拼回 | `_seg_msgs_user_message` 收割固化、`_user_content` 统一拼接、`_turn_end_event`/`_replay_events` 落盘回填；旧档无字段→空串 |
-| **C. 断点预置** | 每次请求打 3 处：system / 上轮 user / 当前 user；修 Bug①（注释「user 之前」、实际打在 user 上→转正为预热断点） | `_walk_plan` 记 `_cache_history_user_end_idx`，`_apply_explicit_cache_breakpoints` 三断点 + 幂等 + 去重 |
+| **C. 断点预置** | 每次请求打 **4 处**（二轮定稿）：system / 上轮 user / 上轮 answer / 倒数第二条 assistant；修 Bug①（注释「user 之前」、实际打在 user 上→转正为预热断点） | `_walk_plan` 记 `_cache_history_user_end_idx` + `_cache_history_answer_end_idx`，`_apply_explicit_cache_breakpoints` 四断点 + 幂等 + 去重 |
 
-**验证**：见 `test/test_cache_boundaries.py`（ltm 位置 / hint 一致 / 3 断点落点 / 预热语义 / 旧档兼容 / 幂等）；真实 dump 对比预期轮边界 s0 共同前缀从 ~40K token 延伸到上一轮 user，s0 命中率显著提升。
+**验证**：见 `test/test_cache_boundaries.py`（44/44：ltm 位置 / hint 一致 / 4 断点落点 / 预热语义 / 旧档兼容 / 幂等 / 轮末回退）；`test_explicit_prompt_cache.py` 23/23；其余 4 套回归 16+25+42+13 全绿；py_diag 无诊断。真实 dump（t2593_s3，清洗旧标记后）落点 `[0, 286, 291, 297]` = 期望 `[system, 上轮user, 上轮answer, 倒数第二条assistant]`。详见下方「二轮定稿」节。
+
+## 二轮定稿：倒数第二条 assistant + 上轮 answer + 真 bug 修复（2026-12-06，commit `50900ac`）
+
+**用户裁定链**：初版 3 断点 → 用户「把最后一个断点落在倒数第二条 assistant」→ 再追加「上轮 answer」→ 终版 **4 断点 = 官方上限**。断点②③④ 覆盖上一轮 user→steps→answer 完整形态 + 当前轮 steps 的滚动稳定锚。
+
+**真 bug（真实 dump 验证才暴露，单测覆盖不到）**：轮末 `_current=None` 时 steps 区为空，断点④ 回退逻辑会误打在末条 **tool** 上（不是 assistant）。构造场景都有 `_current`，单测抓不到。修法：回退时确认 `uend-1` 确实是 user 消息才打，否则不打。
+
+**验证**：`test_cache_boundaries` 44/44、`test_explicit_prompt_cache` 23/23，其余 4 套回归 16+25+42+13 全绿；py_diag 无诊断；真实 dump（t2593_s3）落点 `[0, 286, 291, 297]` 与期望一致。
+
+**生效方式（重要边界）**：`/restart` 后生效。当前 basalt/Strata 是 **mark-only 模式**（标记发过去被静默忽略），所以本次改动**暂时不改变命中率**——它是为 Strata 显式缓存 PR 落地后按语义边界识别做的**应用层准备**。当前命中断点仍由 provider 自动前缀缓存决定（A+B 的 ltm 前移 + hint 固化已在上一轮生效）。
+
+**遗留**：施工牌要求的线上实测「280→286+ / s0 命中 21%→90%+」未做——工作区无历史投影 dump / `llm_calls.jsonl`（旧探针已删），已用离线投影对比 + 真实单轮 dump 落点验证替代；真实命中率跃升需 `/restart` 后新轮 + 开投影转储确认。
 
 ## 相关页面
 

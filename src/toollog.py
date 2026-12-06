@@ -19,11 +19,17 @@ _data（_ToolLogStore 单例，按 sessions_root 键控）——旧实现每个 
 from __future__ import annotations
 
 import json
+import logging
+import shutil
+import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
 from tools import Tool
+
+_LOGGER = logging.getLogger("agt.toollog")
 
 # —— 距离衰减参数（模块级变量，运行时可 set_detail_params 改）——
 DETAIL_BASE = 1500   # 当前步（d=0）的最大摘要字数
@@ -59,7 +65,8 @@ class _ToolLogStore:
 
     lock 保护 data/counters/path 读写与 jsonl append——多 session 线程并发 record 时
     行序不交错（修复旧实现多实例各自 open append 同一文件的潜在交错）。"""
-    __slots__ = ("data", "path", "counters", "lock", "loaded")
+    __slots__ = ("data", "path", "counters", "lock", "loaded",
+                 "db_lock", "db_done", "db_bad")
 
     def __init__(self):
         self.data: dict[str, dict] = {}       # call_id -> entry（全 repo 共享）
@@ -67,6 +74,10 @@ class _ToolLogStore:
         self.counters: dict[str, int] = {}    # prefix（可为 ""）-> 已用最大序号 N
         self.lock = threading.RLock()
         self.loaded = False                   # jsonl 是否已整表读入（同 store 只读一次）
+        # —— toollog 入表（用户裁定 2026-12-06）——
+        self.db_lock = threading.RLock()      # 串行化本 store 的 db 句柄重建（与 lock 分开，避免长写阻塞投影）
+        self.db_done: Optional[bool] = None   # None=未查 / True=已迁移（读写走 db）/ False=未迁移（走 jsonl）
+        self.db_bad = False                   # db 不可用（损坏/无权限）→ 本 store 生命周期内降级 jsonl
 
 
 _STORES: dict[str, "_ToolLogStore"] = {}
@@ -89,6 +100,336 @@ def store_for(sessions_root) -> _ToolLogStore:
             st = _ToolLogStore()
             _STORES[k] = st
         return st
+
+
+# ========== toollog 入表（SQLite，用户裁定 2026-12-06） ==========
+# 背景：repo 共享 toollog.jsonl 的冷态整表读是 restart 后最大单项（生产 102MB/3 万行 ≈ 47s）。
+# 流程：启动 session 后备份 jsonl 一份 → 后台线程分批迁入 sessions 根/render_chars.db 的
+# toollog 表 → 写 tl_meta 'done' 标记 → 下次启动直接读表（1-2s），跳过 jsonl 解析。
+# jsonl 继续 append（dashboard 回填读它 / 人类可读存档 / 迁移失败与损坏时回退兜底）。
+# 未标记（未迁移 / 迁移中 / 迁移失败 / db 不可用）→ 行为与旧实现完全一致。
+
+TL_DB_NAME = "render_chars.db"           # 与 session.py 的 step_rsn/turn_rsn 同库（WAL 多连接安全）
+TL_MIGRATE_MIN_BYTES = 5 * 1024 * 1024   # jsonl 超过此体积才自动起后台迁移线程
+TL_BATCH = 2000                          # 迁移/读表每批行数
+_TL_DDL = (
+    "CREATE TABLE IF NOT EXISTS toollog("
+    "call_id TEXT PRIMARY KEY, name TEXT, arguments TEXT, result TEXT,"
+    " step INTEGER, turn INTEGER)",
+    "CREATE TABLE IF NOT EXISTS tl_meta(k TEXT PRIMARY KEY, v TEXT)",
+)
+_TL_COLS = "call_id,name,arguments,result,step,turn"
+_TL_INSERT = f"INSERT OR REPLACE INTO toollog({_TL_COLS}) VALUES (?,?,?,?,?,?)"
+
+_TL_CONNS: dict = {}          # sessions 根键 -> sqlite3.Connection
+_TL_CONNS_GUARD = threading.Lock()
+_TL_MIGRATING: set = set()    # 正在后台迁移的 sessions 根键（多 session 实例只起一条线程）
+_TL_MIGRATE_GUARD = threading.Lock()
+
+
+def _tl_db(sessions_root, create: bool = True):
+    """sessions 根下共享 SQLite 连接（render_chars.db，WAL）。失败 → None（调用方降级 jsonl）。
+    toollog.py 不 import session（循环依赖），连接/建表自带；与 step_rsn 表同库共存。"""
+    try:
+        root = Path(sessions_root)
+    except Exception:
+        return None
+    key = _store_key(root)
+    with _TL_CONNS_GUARD:
+        conn = _TL_CONNS.get(key)
+        if conn is None:
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+                c = sqlite3.connect(str(root / TL_DB_NAME), timeout=30,
+                                    check_same_thread=False)
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")   # WAL+NORMAL：崩溃安全且不必每步 fsync
+                conn = c
+                _TL_CONNS[key] = conn
+            except Exception:
+                _LOGGER.warning("toollog db 不可用（降级 jsonl）：%s", root, exc_info=True)
+                return None
+        if create:
+            try:
+                for ddl in _TL_DDL:
+                    conn.execute(ddl)
+                conn.commit()
+            except Exception:
+                _LOGGER.warning("toollog 建表失败（降级 jsonl）：%s", root, exc_info=True)
+                return None
+        return conn
+
+
+def close_db_handles(sessions_root=None):
+    """关闭（并丢弃）toollog 的 db 连接缓存；sessions_root 留空=全部（测试/工具用）。"""
+    with _TL_CONNS_GUARD:
+        keys = list(_TL_CONNS) if sessions_root is None else [_store_key(sessions_root)]
+        for k in keys:
+            conn = _TL_CONNS.pop(k, None)
+            try:
+                conn and conn.close()
+            except Exception:
+                pass
+
+
+def _tl_meta_get(conn, k: str):
+    """读 tl_meta 的 v（表缺失/异常 → None）。"""
+    try:
+        row = conn.execute("SELECT v FROM tl_meta WHERE k=?", (k,)).fetchone()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
+def _tl_meta_put(conn, k: str, v: str) -> bool:
+    """写 tl_meta（失败 False）。"""
+    try:
+        conn.execute("INSERT OR REPLACE INTO tl_meta(k, v) VALUES (?,?)", (k, v))
+        conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def _entry_to_row(e: dict) -> tuple:
+    """entry dict → toollog 表一行（arguments 用 json.dumps 保真）。"""
+    return (str(e.get("call_id") or ""), str(e.get("name") or ""),
+            json.dumps(e.get("arguments") if e.get("arguments") is not None else {},
+                       ensure_ascii=False),
+            str(e.get("result") if e.get("result") is not None else ""),
+            e.get("step"), e.get("turn"))
+
+
+def _row_to_entry(row) -> Optional[dict]:
+    """toollog 表一行 → entry dict（arguments json.loads 还原；坏行返回 None）。"""
+    cid, name, args, result, step, turn = row
+    cid = str(cid or "")
+    if not cid:
+        return None
+    arguments: object = {}
+    if args:
+        try:
+            arguments = json.loads(args)
+        except Exception:
+            arguments = {}
+    if not isinstance(arguments, dict):     # 旧记录可能是非 dict（原样保留，与 jsonl 口径一致）
+        pass
+    return {"call_id": cid, "name": name or "", "arguments": arguments,
+            "result": result or "", "step": step, "turn": turn}
+
+
+def _tl_sync_tail(conn, jsonl_path, stats=None) -> int:
+    """db 模式下的 jsonl 尾增量同步：把 jsonl 比 tl_meta 'pos' 多出的行补进表（幂等）。
+
+    覆盖两类漏写：① 迁移完成时旧代码进程（只写 jsonl）继续 append 的行；② 迁移收尾与
+    record 双写切换瞬间的并发 append。pos 每次同步后前移到 EOF（下次只扫新增），
+    已双写进表的行重复插入幂等无害。异常 → 原 pos（读侧照常不阻塞）。"""
+    try:
+        size = jsonl_path.stat().st_size
+        pos = int(_tl_meta_get(conn, "pos") or 0)
+    except Exception:
+        return 0
+    if size == pos:
+        return pos
+    start = pos if 0 <= pos <= size else 0     # 文件被重写/截断 → 全量补扫一次
+    st_ = stats if stats is not None else {"bad": 0}
+    try:
+        newpos = _tl_scan_into(conn, jsonl_path, start, st_)
+    except Exception:
+        return pos
+    _tl_meta_put(conn, "pos", str(newpos))
+    return newpos
+
+
+def _store_fill_from_db(conn, st) -> int:
+    """把 toollog 表整批读入共享 store（arguments 还原 + counter 按 call_id 推导）。返回读入行数。"""
+    n = 0
+    cur = conn.execute(f"SELECT {_TL_COLS} FROM toollog")
+    while True:
+        rows = cur.fetchmany(TL_BATCH)
+        if not rows:
+            break
+        for row in rows:
+            e = _row_to_entry(row)
+            if e is None:
+                continue
+            cid = e["call_id"]
+            st.data[cid] = e
+            pfx, k = _split_call_id(cid)
+            if k > 0:
+                st.counters[pfx] = max(st.counters.get(pfx, 0), k)
+        n += len(rows)
+    return n
+
+
+def _tl_backup(jsonl_path: Path) -> Optional[str]:
+    """迁移前备份 jsonl → <同名>.bak（已存在则覆盖：done 后不再迁移，只备一次）。
+    返回备份路径字符串；失败 None（调用方据此放弃迁移）。
+
+    ⚠ 不用 shutil.copy2：Windows 上它的 copystat 会让并发的 jsonl append 拿到
+    PermissionError（2026-12-06 实测 200 次写丢 30+ 行）——copyfile 只读源文件、
+    不动元数据，与 append 完全兼容。"""
+    bak = jsonl_path.with_name(jsonl_path.name + ".bak")
+    try:
+        shutil.copyfile(str(jsonl_path), str(bak))
+        return str(bak)
+    except Exception:
+        _LOGGER.warning("toollog 备份失败（放弃迁移）：%s", jsonl_path, exc_info=True)
+        return None
+
+
+def _tl_scan_into(conn, path: Path, start: int, stats: dict) -> int:
+    """从字节位置 start 起分批读 jsonl 插入 toollog 表；返回读到的字节位置。
+    坏行（JSON 解析失败）跳过计数；末尾半行（无换行、解析失败）不回退位置——留给下一轮补扫。"""
+    pos = start
+    pending: list = []
+
+    def _flush():
+        if pending:
+            conn.executemany(_TL_INSERT, pending)
+            conn.commit()
+            pending.clear()
+
+    with open(path, "rb") as f:
+        if start:
+            f.seek(start)
+        for raw in f:
+            complete = raw.endswith(b"\n")
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                pos += len(raw)
+                continue
+            try:
+                e = json.loads(line)
+            except Exception:
+                if not complete:
+                    break                    # 半行：位置不前进，下一轮补扫
+                stats["bad"] += 1
+                pos += len(raw)
+                continue
+            cid = e.get("call_id") if isinstance(e, dict) else None
+            if not cid:
+                stats["bad"] += 1
+                pos += len(raw)
+                continue
+            pending.append(_entry_to_row(e))
+            pos += len(raw)
+            if len(pending) >= TL_BATCH:
+                _flush()
+    _flush()
+    return pos
+
+
+def migrate_toollog_to_db(sessions_root, jsonl_path=None, dry_run: bool = False) -> dict:
+    """把共享 toollog.jsonl 整表迁入 <sessions_root>/render_chars.db 的 toollog 表（幂等）。
+
+    步骤：查 tl_meta 'done'（已迁移 → 直接返回）→ 备份 jsonl → toollog.jsonl.bak →
+    分批 INSERT OR REPLACE（坏行跳过计数）→ 写 tl_meta done。
+    并发安全：迁移期间新 append 的行先由尾补扫兜住（写 done 前 + 写 done 后各补一轮）；
+    写 done 后 session 的 record 双写接管（重复插入幂等）。
+    任何异常 → 不写标记（下次启动仍走 jsonl，可重试；表里半成品行无害——读侧只认标记）。
+
+    dry_run=True 只统计（建内存库、不备份、不落盘）。
+    返回 {status: done|already|dry-run|failed|no-file, rows, bad, backup, seconds, error}。"""
+    t0 = time.time()
+    root = Path(sessions_root)
+    jp = Path(jsonl_path) if jsonl_path else (root / "toollog.jsonl")
+    out = {"status": "failed", "rows": 0, "bad": 0, "backup": None,
+           "seconds": 0.0, "error": ""}
+    if not jp.exists():
+        out["status"] = "no-file"
+        return out
+    stats = {"bad": 0}
+    try:
+        conn = sqlite3.connect(":memory:") if dry_run else _tl_db(root, create=True)
+        if conn is None:
+            out["error"] = "db 不可用"
+            return out
+        for ddl in _TL_DDL:
+            conn.execute(ddl)
+        if not dry_run and _tl_meta_get(conn, "done") is not None:
+            out["status"] = "already"
+            return out
+        if not dry_run:
+            out["backup"] = _tl_backup(jp)
+            if out["backup"] is None:
+                out["error"] = "备份失败"
+                return out
+        size0 = jp.stat().st_size
+        pos = _tl_scan_into(conn, jp, 0, stats)
+        out["rows"] = conn.execute("SELECT COUNT(*) FROM toollog").fetchone()[0] if not dry_run else None
+        if dry_run:
+            out["status"] = "dry-run"
+            out["rows"] = conn.execute("SELECT COUNT(*) FROM toollog").fetchone()[0]
+            out["bad"] = stats["bad"]
+            out["seconds"] = round(time.time() - t0, 2)
+            return out
+        # 尾增量补扫：迁移期间（读过 size0 之后）append 的行
+        for _ in range(2):
+            new_pos = _tl_scan_into(conn, jp, pos, stats)
+            if new_pos <= pos:
+                break
+            pos = new_pos
+        if not _tl_meta_put(conn, "done", str(int(time.time()))):
+            out["error"] = "写标记失败"
+            return out
+        # 标记已写：本进程的 store 立即转 db 模式（record 双写接管），再补一轮尾增量闭合窗口
+        try:
+            st = store_for(root)
+            st.db_done = True
+            pos = _tl_scan_into(conn, jp, pos, stats)
+        except Exception:
+            pass
+        _tl_meta_put(conn, "pos", str(pos))   # 尾增量水位：下次启动读表前只补扫其后的新增行
+        out["status"] = "done"
+        out["rows"] = conn.execute("SELECT COUNT(*) FROM toollog").fetchone()[0]
+        out["bad"] = stats["bad"]
+        out["seconds"] = round(time.time() - t0, 2)
+        return out
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+        _LOGGER.warning("toollog 入表失败（下次启动仍读 jsonl）：%s", jp, exc_info=True)
+        return out
+    finally:
+        if dry_run:
+            try:
+                conn.close()      # noqa: F821  (dry-run 内存库交还)
+            except Exception:
+                pass
+
+
+def start_background_migration(sessions_root, jsonl_path=None) -> bool:
+    """jsonl 体积超阈值且未迁移 → 起后台 daemon 线程迁移（同根只起一条）。返回是否起了线程。"""
+    try:
+        jp = Path(jsonl_path) if jsonl_path else (Path(sessions_root) / "toollog.jsonl")
+        if not jp.exists() or jp.stat().st_size < TL_MIGRATE_MIN_BYTES:
+            return False
+    except Exception:
+        return False
+    key = _store_key(sessions_root)
+    with _TL_MIGRATE_GUARD:
+        if key in _TL_MIGRATING:
+            return False
+        _TL_MIGRATING.add(key)
+
+    def _run():
+        try:
+            r = migrate_toollog_to_db(sessions_root, jp)
+            if r.get("status") in ("done", "already"):
+                _LOGGER.info("toollog 已入表 %s：%s 行 / 坏行 %s / %.1fs（%s）",
+                             jp, r.get("rows"), r.get("bad"), r.get("seconds"),
+                             r.get("backup") or "无备份")
+            else:
+                _LOGGER.warning("toollog 入表未完成（%s / %s）——下次启动仍读 jsonl",
+                                r.get("status"), r.get("error"))
+        except Exception:
+            _LOGGER.warning("toollog 后台入表异常（下次启动仍读 jsonl）", exc_info=True)
+        finally:
+            with _TL_MIGRATE_GUARD:
+                _TL_MIGRATING.discard(key)
+
+    threading.Thread(target=_run, name="toollog-migrate", daemon=True).start()
+    return True
 
 
 def _split_call_id(call_id: str) -> tuple:
@@ -198,6 +539,7 @@ class ToolLog:
                 st.data[call_id] = entry
                 if st.path is not None:
                     self._append_line(entry)
+                    self._db_put(entry)   # db 模式双写（jsonl 仍 append：dashboard 回填/存档/回退兜底靠它）
         else:
             self._buffer[call_id] = entry
         return entry
@@ -254,18 +596,33 @@ class ToolLog:
             elif merged:
                 for e in merged:      # 文件已由同 store 其它实例建立：buffer 记录补 append
                     self._append_line(e)
+                    self._db_put(e)   # 已迁移（db 模式）时同步补表
 
     def _append_line(self, entry: dict):
-        """append 一行（须持 store.lock，调用方保证）。落盘失败不影响主循环（内存里仍有）。"""
+        """append 一行（须持 store.lock，调用方保证）。落盘失败不影响主循环（内存里仍有）。
+
+        Windows 实测（2026-12-06）：文件被其它句柄短暂占用时 open 抛 PermissionError——
+        旧实现静默 `except: pass` 会**丢掉整行**（迁移备份期间实测 200 次写丢 30+ 行）。
+        改为：先序列化，再最多 3 次重试（10ms 退避），仍失败才放弃。"""
         st = self._store
         path = st.path if st is not None else None
         if path is None:
             return
         try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            line = json.dumps(entry, ensure_ascii=False) + "\n"
         except Exception:
-            pass
+            return
+        for attempt in range(3):
+            try:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(line)
+                return
+            except Exception:
+                if attempt == 2:
+                    _LOGGER.warning("toollog append 失败（内存仍保留该条）：%s", path,
+                                    exc_info=True)
+                else:
+                    time.sleep(0.01)
 
     def _flush_all(self):
         """把共享 store 的 entry 全量写入文件（建立或重建）。须持 store.lock。
@@ -281,10 +638,65 @@ class ToolLog:
         except Exception:
             pass
 
+    # ========== 入表读/写（用户裁定 2026-12-06） ==========
+
+    def _tl_store_conn(self, create: bool = True):
+        """共享 store 对应 sessions 根的 db 连接（无路径 / db 不可用 → None）。
+        db 不可用一次即置 store.db_bad：本 store 生命周期内一律降级 jsonl（不反复重试拖慢主循环）。"""
+        st = self._store
+        if st is None or st.path is None or st.db_bad:
+            return None
+        conn = _tl_db(st.path.parent, create=create)
+        if conn is None:
+            st.db_bad = True
+        return conn
+
+    def db_mode(self) -> bool:
+        """是否 db 读模式（tl_meta 有 done 标记）。首查后缓存于共享 store；db 不可用 → False（走 jsonl）。"""
+        st = self._store
+        if st is None:
+            return False
+        if st.db_done is not None:
+            return st.db_done and not st.db_bad
+        with st.db_lock:
+            if st.db_done is not None:
+                return st.db_done and not st.db_bad
+            try:
+                if not (st.path.parent / TL_DB_NAME).exists():
+                    st.db_done = False        # 从未迁移过：不建空库文件（保持现状零痕迹）
+                    return False
+            except Exception:
+                st.db_done = False
+                return False
+            conn = self._tl_store_conn(create=False)
+            st.db_done = bool(conn is not None and _tl_meta_get(conn, "done") is not None)
+            return st.db_done and not st.db_bad
+
+    def _db_put(self, entry: dict) -> bool:
+        """db 模式下把一条记录写进 toollog 表（幂等 INSERT OR REPLACE）。非 db 模式/失败 → False。"""
+        st = self._store
+        if st is None or not self.db_mode():
+            return False
+        conn = self._tl_store_conn(create=True)
+        if conn is None:
+            return False
+        with st.db_lock:
+            try:
+                conn.execute(_TL_INSERT, _entry_to_row(entry))
+                conn.commit()
+                return True
+            except Exception:
+                st.db_bad = True     # 写表失败：降级 jsonl（已 append，数据不丢）
+                _LOGGER.warning("toollog 写表失败（本 store 降级 jsonl）", exc_info=True)
+                return False
+
     def load_from_jsonl(self, path: Path):
-        """流式读 jsonl 全部 entry 进共享 store（恢复各前缀 counter）。同 store 只整表读
-        一次——第二个及以后的 session 实例直接复用（内存治理：不再每实例整表读一遍）。
-        假定调用方随后会 set_path 同一路径。"""
+        """整表恢复共享 store（恢复各前缀 counter）。同 store 只整表读一次——第二个及以后的
+        session 实例直接复用（内存治理：不再每实例整表读一遍）。假定调用方随后会 set_path 同一路径。
+
+        toollog 入表（2026-12-06）：tl_meta 有 done 标记 → 改从 toollog 表整批读入（秒级），
+        跳过 jsonl 解析；无标记 / db 不可用 → 与旧实现完全一致的 jsonl 路径，并在末尾对
+        超阈值 jsonl 起后台迁移线程（下次启动即走表）。"""
         p = Path(path)
         self.bind(p.parent)           # buffer 先并入（旧实现 load 不清 _data，旧记录保留）
         st = self._store
@@ -292,7 +704,19 @@ class ToolLog:
             st.path = p
             if st.loaded:
                 return
-            if not p.exists():
+            if self.db_mode():        # ① 已迁移：读表（先补扫 jsonl 尾增量，闭合旧代码进程的写入窗口）
+                try:
+                    conn = self._tl_store_conn(create=True)
+                    _tl_sync_tail(conn, p)
+                    n = _store_fill_from_db(conn, st)
+                    st.loaded = True
+                    _LOGGER.info("toollog 从 db 恢复 %d 条（%s）", n, p.parent)
+                    return
+                except Exception:
+                    st.db_bad = True
+                    st.loaded = False
+                    _LOGGER.warning("toollog 读表失败，回退 jsonl：%s", p, exc_info=True)
+            if not p.exists():        # ② 未迁移：现状 jsonl 路径
                 st.loaded = True
                 return
             try:
@@ -313,6 +737,12 @@ class ToolLog:
                         if n > 0:
                             st.counters[pfx] = max(st.counters.get(pfx, 0), n)
                 st.loaded = True
+            except Exception:
+                pass
+        # ③ 大文件且未迁移 → 后台线程迁入表（下次启动读 db；失败则下次仍走本路径）
+        if not st.db_bad:
+            try:
+                start_background_migration(p.parent, p)
             except Exception:
                 pass
 

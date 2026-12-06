@@ -74,6 +74,22 @@ cache_breakpoint(turn=582, step=2, session_dir="", context_chars=120) -> str
 
 **后续（2026-10-23 · 三）**：位置漂移型已按「修折叠」治本——折叠语义重做（首窗 200 / 每次折 100 / 触发线递进 200→300→400…，`folded` 由步数确定性推导），断点频率从**每步**降到**每 100 步一次**，预期命中 86% → ~99%（见 [context-engine · 折叠语义重做](../architecture/context-engine.md#后记二折叠语义重做首窗-200--每次折-100--触发线递进2026-10-23--三用户裁定已落地)）。本例的教训对诊断口诀的补充：**「结构性 miss」要先做错位对齐判型再给修法**——本轮同页两条分流口诀至此闭合（归零→查 system/tools；恒定+大体积→查内容；恒定+错位即中→查折叠游标）。
 
+### 第三类分流：轮边界 s0 低命中——共同前缀比对看位置漂移（2026-12）
+
+**补充（2026-12）**：前面两类分流都是「相邻调用」视角（步内 / 轮内）。轮边界 s0 命中率低时需要换一种取数法——**对相邻轮投影 dump 做共同前缀消息数比对**，而不是只看首个差异下标：
+
+| 边界形态 | 共同前缀分叉点 | 归因 |
+|---|---|---|
+| 分叉恒在 ltm 段（长期记忆 system ↔ 上一轮 user） | 装配顺序 `history → ltm → user_message` 导致 ltm 每轮右移 | 位置漂移，改装配顺序（ltm 前移到 history 之前） |
+| 剔除 ltm 后分叉在上一轮 user | 当前轮 user 带 `_before_turn_hint`，归档轮渲染裸 user | 内容形态不一致，hint 随归档轮还原 |
+| 分叉在折叠摘要开头 | SOS 摘要自身变化/覆盖轮次倒退 | 档位重定型或回退，单独查 |
+
+**取数两路**：① 投影 dump 逐条共同前缀比对（定位分叉段）；② `llm_calls.jsonl` 按 (turn, step) 统计 `cached_tokens / prompt_tokens`（scene=`react·_main_`、outcome=ok）——后者用来确认「哪些轮 s0 掉点、s1 起是否恢复」。临时探针文件用完即删。
+
+**与错位对齐的区别**：上一节的「错位对齐」用于判**轮内**窗口滑动（同一轮相邻步）；本节的「共同前缀比对」用于判**轮间**装配/渲染形态漂移（相邻轮 s0）。两者都是「位置漂移型 miss」，但修法不同——前者改折叠游标，后者改装配顺序与归档渲染。
+
+完整 8 边界证据表与三层修复方案（含断点必须提前一轮预置的 Strata 语义）见 [显式缓存断点 · 选点纪律与轮边界漂移治理](../architecture/explicit-cache-breakpoints.md)。
+
 ## 与其他模块的关系
 
 - **消费方**：projections 转储——[上下文引擎 · 投影转储文件名与 t/s 标记](../architecture/context-engine.md#投影转储文件名与-ts-标记commit-4aced81)（JSON 化格式，commit 2dc64f2 起）；t/s 命名与 [/stats 页](../guides/ops.md#stats-页webui-统计按钮) 折线 tooltip 同源，排障闭环（stats 看到异常点 → 打开 dump → cache_breakpoint 对拍）

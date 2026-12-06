@@ -1317,6 +1317,14 @@ if max_steps and len(steps) >= max_steps:                    # >= 与旧 > 不�
 
 **别与 `Agent.max_steps` 混淆**：本条改的是 `Session.max_steps_per_turn`（**投影窗口**：当前轮保留多少步给模型看，超窗折叠成占位行；存档/events 里的步一条不少）。`Agent.max_steps`（agent.py，**执行上限**：到步即打「⚠️ 达到最大步数，强制收尾」；出厂默认 200=settings.json 构造时读盘（2026-11-15 起，旧 50），子 Agent 可声明/派活覆盖，见 [多 Agent · 子 Agent 步数上限三级取值](multi-agent.md#子-agent-步数上限三级取值派活-max_steps--声明-max_steps--默认-502026-10-07用户提案)）——两者同名不同物，调参时别互相套用。
 
+## 轮边界 miss 的新一类：ltm 段位置漂移 + 上轮 user 的 hint 形态不一致（2026-12，待裁定）
+
+**8 个轮边界逐字节共同前缀比对**推翻了「轮边界前缀稳定」的旧假设：5/8 边界在 **ltm 段**断裂（默认装配 `history → ltm → user_message`，上一轮并入 history 时 ltm 右移一轮），2/8 在更早的历史段重排处断裂，1/8 是 SOS 摘要自身变化且覆盖轮次倒退。另一路不一致来自当前轮 user 的 `_before_turn_hint` merge：归档轮渲染裸 user，跨轮比对时「上轮 user 之后必变」。
+
+用户据此提出 Strata 语义下的关键纪律：**断点移动必须提前一轮**——本次请求才带新断点，网关下一轮才吃得到缓存，等于白标一轮；应先按原形态发一次请求固化断点，再应用新投影形态。已提交三层修复方案（A ltm 前移 / B hint 稳定化 / C 断点预置 + 修 Bug①「注释写 user 之前、实际打在 user 上」），**尚未施工，待用户拍板**。
+
+完整证据表、代码位置与方案细节见 [显式缓存断点 · 选点纪律与轮边界漂移治理](explicit-cache-breakpoints.md)。诊断口诀补充：`cached` 在轮边界掉点 → 先做相邻轮共同前缀比对，看断在 ltm / 历史重排 / SOS 摘要哪一类，再决定改装配顺序还是改渲染形态。
+
 ## system 段 append-not-replace（2026-09-12）
 
 缓存连续时把 system 新版本 append 进当前轮（历史前缀完整命中）、毕业/折叠/tools 变化等断点处归一化清账（append-not-replace，spec s_eb14a8fd）——专题块见下方。
@@ -1802,3 +1810,16 @@ essages（system + 3 轮对话，~300 tok），只变换 tools 数组（2 个真
 - [multi-agent](multi-agent.md) — 子 Agent assembly DSL（`|optional` 段默认不装配、`=on` 按需打开）与 reuse 隔离
 - [运维与排障](../guides/ops.md) — /stats 页、投影转储、/context live 分段统计、常见错误对照
 - [系统总览](../architecture/overview.md) — 模块地图、数据流
+## render_chars.db 的架构边界：db=加载格式，内存=查询存储（2026-12-06）
+
+sessions 根下的 `render_chars.db`（WAL）现承载四类表：`render_chars`（渲染字符缓存）、`step_rsn`/`turn_rsn`（reasoning 入表，commit 2113295）、`toollog`+`tl_meta`（toollog 入表，commit 9954695）。
+
+**必须守住的边界语义**（勿误读为"投影查表"）：
+
+- **db 是持久化/加载格式，不是查询期存储**。启动时 `_store_fill_from_db` / `_fill_reasoning_from_db` 一次性 SELECT 全表灌进**内存映射**（store.data / turns 的 step.reasoning）；投影热路径（`toollog.get/view`、`_steps_to_messages`）查的始终是**内存 O(1) 字典**，全程不碰 db。
+- 实测依据（生产 28982 条，20 万次查询微基准）：内存 dict 查 **387 ns/次** vs SQLite 逐条查 **22.17 µs/次**——查 db 慢 **57×**。若把投影改成查表：启动省 0.6s，但每轮投影多花 ~0.44ms、2591 轮全投影 1.15s，越用越亏。
+- 入表的收益点在**启动建映射**：toollog 冷读 47.05s → db 0.57-0.79s（~60-82×）；reasoning 剥离后 events.jsonl 54MB → ~10MB、load 13.27s → 6.27s（2.12×）。
+- 写侧双写：`record` = db INSERT OR REPLACE + 内存 + jsonl append（jsonl 保留：dashboard 回填/可读存档/回退兜底）；step/turn_end 事件带 `rsn`/`arsn` 标记 + `rsn_k`/`arsn_k` 键、不内联 reasoning（旧档无标记照常从 events 回放，双轨兼容）。
+- `tl_meta`：`done`（迁移完成标记，下次启动查表跳过 jsonl 解析）+ `pos`（字节水位——迁移后旧进程仍只写 jsonl，db 模式每次 load 按 pos 增量补扫）。备份 `toollog.jsonl.bak` 用 copyfile（copy2 的 copystat 在 Windows 锁源文件丢行）。
+
+

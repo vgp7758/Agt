@@ -988,13 +988,53 @@ decide 强制重算 / _chat_msgs 顺序）。
 | ③ | `Session._decide_switch_shape(name)` | 当前 provider 无建档或指纹不符时**扫 sibling `tier_*.json`** 找指纹匹配的兄弟建档直接采用（日志「跨 provider 同参建档采用」）——不必重算；过滤三条：跳过**同名**、跳过**源 provider 曾超窗拒收**的（形态不可信）、est 仍按当前窗口重算校验（超窗照拒） |
 | ④ | `agent._on_model_switch` | `old_fp` 内联合成同步去掉 `prev_name`——旧 provider flush 落盘的建档写的就是两元指纹，与 Session 侧口径一致 |
 
-**est 锚点随建档走（有意为之）**：复用兄弟建档会连带源模型的实测 token/字符比率——只影响 adopt 前的窗口预判精度（真超窗由请求层 `_window_exceeded` 兜底并记名强制重算），目标模型跑过一轮后锚点按自己的实测刷新覆盖。
+**est 锚点随建档走（有意为之）**：复用兄弟建档会连带源模型的实测 token/字符比率——只影响 adopt 前的窗口预判精度（真超窗由请求层 `_window_exceeded` 兜底并记名强制重算），目标模型跑过一轮后锚点按自己的实测刷新覆盖。~~增量换算同样吃源模型比率~~ → **同日后记二补上了精度修正**：`fp_ratio` 表按 (指纹, 模型) 存各模型实测 cpt，预判时增量用当前模型比率折算（存量仍用源锚）——见下方子节。
 
 **与前端两块无关**：WebUI 切卡片仍走「手动切模型 → 无条件全量重刷」（`invalidate_projection`，本节上文）——去名省的是**档位建档**的重复计算，不改变切模型必然重定型这条语义。
 
 **验证**：新增 `test/test_profile_fp_share.py` **14/14**（指纹形态不含模型名 / `_fp_matches` 旧格式兼容 / 跨 provider 复用 / 参数不同不复用 / 源超窗拒收不复用 / est 超窗仍拒 / meta 旧格式指纹 load 不置 dirty）；回归 `test/test_tier_shape_split.py` **11 passed**——顺带修掉一处**陈旧断言**（原断言捕获 `_emit("已采用")`，但 2026-11-12 起该路径改走 `_LOG.info`，改 caplog 断言）；recalc 分支用例改用**不同窗口**的 provider 才能验证「重算」路径（同参的现在会被复用——这正是新语义）。py_diag 无诊断。
 
 **关联**：建档文件仍是 per-provider，只是**查找范围扩到同指纹兄弟**——对断点诊断的影响（切同参卡片不再换 SOS 覆盖轮次）见 [显式缓存断点 · SOS 摘要覆盖轮次倒退诊断](explicit-cache-breakpoints.md)。
+
+### 后记二：指纹×模型 token/char 系数表——跨卡复用时 est 预判精度修正（2026-12-06 同日收官，commit 0b3a184，用户提案）
+
+**用户提案原话**：「我感觉确实可以存一份该指纹下各模型的 token/char 系数用于预判时的精度修正」——直指上一节「est 锚点随建档走」留下的已知缺口：跨 provider 同参复用兄弟建档时，**存量 token 锚点 `est_tokens` 是源模型的**，而增量换算 `(chars_now - est_chars) / cpt` 若沿用源模型建档里的 `lc/lt`，**tokenizer 不同的模型比率本就不同**（同一串字符，字符量近似、token 量不等），预判必然偏。
+
+**表结构**（`Session._fp_ratio_conn`，复用 `render_chars.db`，与 reasoning / toollog 同库；建表失败静默降级为 None）：
+
+```sql
+CREATE TABLE IF NOT EXISTS fp_ratio
+  (fp TEXT, model TEXT, cpt REAL, ts INTEGER, PRIMARY KEY(fp, model))
+```
+
+键 =（**投影指纹**，**模型名**）——与上一节的去名指纹互补：指纹管「投影形态/建档共享」，模型名管「tokenizer 换算比率各算各的」。
+
+**三处改动（src/session.py）**：
+
+| # | 位置 | 语义 |
+|---|---|---|
+| ① | `_fp_ratio_put(cpt)`，`observe_llm_usage` 校准 EMA 之后调用 | 每步实测后 UPSERT 当前 (指纹, 模型) 的 `cpt`；异常 try/except 吞掉（表坏不影响主链路） |
+| ② | `_fp_ratio_get()` | 查当前 (指纹, 模型)；无记录/越界（限 1.0~8.0 合理域）/异常 → `None`，调用方回退 |
+| ③ | `_est_shape_tokens(shape)` | `cpt = own_cpt or 源建档 lc/lt` —— **锚点路径与 chars 兜底路径都优先 own_cpt** |
+
+**关键取舍：只修正增量，不动存量**
+
+```
+est = 源模型实测存量 est_tokens + (chars_now − est_chars) / cpt
+                              └── 分母用当前模型实测 cpt（无记录才回退源模型 lc/lt）
+```
+
+存量继续用源模型的**实测 token 锚点**（同一批字符的 token 数确实测自源模型，换成按 cpt 反推会引入系统偏差），只让**新增那部分字符**按当前模型自己的比率折算——这正是「精度修正」而非「全量重估」。无记录时行为与改动前**逐字节一致**（零破坏）。
+
+顺带修掉一处隐性污染：chars 兜底路径原用全局 `self._chars_per_token`（**跨模型共享、会被其它模型的 observe 覆盖**），现改为 `own_cpt or 全局`。
+
+**测试抓到的语义边界**：跨 provider 复用发生在**当前会话目录的 sibling 扫描**（`_find_sibling_shape` 扫 `session_dir` 下的 `tier_*.json`），不是全局注册表。`test_profile_fp_share.py` 第 9 组最初给 A/B 各建独立 tmp 目录 → sibling 扫不到、复用不成立而失败；改成共享同一 `session_dir`（模拟同会话切卡片）后通过。**会话隔离下换卡片 = 新 session_dir = 不共享建档**，这是设计边界不是 bug。
+
+**验证（全绿，随 commit 0b3a184 推送）**：`test_profile_fp_share.py` 扩到 **20/20**（新增第 8 组：observe 写入表 → est 走 own_cpt 修正 → 无记录回退锚点比率 → B 模型跑轮后切自己 cpt；第 9 组：跨 provider 复用 + 系数表联动不阻断 adopt）；回归 `test_tier_shape_split` **11 passed**、`test_cache_boundaries` **44/44**、`test_explicit_prompt_cache` **23/23**、`test_history_reasoning_condense` **16/16**；py_diag 无诊断。
+
+**生效**：需 `/restart`（表首用自动建）。之后同参不同名模型共享建档，且 est 预判按各模型自己的实测比率折算增量。
+
+**关联**：本表随 `render_chars.db` 五表体系（见 [render_chars.db 的架构边界](#render_charsdb-的架构边界db加载格式内存查询存储2026-12-06)）；跨卡切换对断点/SOS 覆盖轮次的影响见 [显式缓存断点 · SOS 摘要覆盖轮次倒退诊断](explicit-cache-breakpoints.md)。
 
 ## recent-file 跟屁虫快照：注入三版演进 + rf 免疫收拢单源 + 源头收缩（2026-08-29，dd7fd81 + 39e7115 + 348adfc + 983c417 + 22eaa04）
 
@@ -1833,7 +1873,7 @@ essages（system + 3 轮对话，~300 tok），只变换 tools 数组（2 个真
 - [系统总览](../architecture/overview.md) — 模块地图、数据流
 ## render_chars.db 的架构边界：db=加载格式，内存=查询存储（2026-12-06）
 
-sessions 根下的 `render_chars.db`（WAL）现承载四类表：`render_chars`（渲染字符缓存）、`step_rsn`/`turn_rsn`（reasoning 入表，commit 2113295）、`toollog`+`tl_meta`（toollog 入表，commit 9954695）。
+sessions 根下的 `render_chars.db`（WAL）现承载五类表：`render_chars`（渲染字符缓存）、`step_rsn`/`turn_rsn`（reasoning 入表，commit 2113295）、`toollog`+`tl_meta`（toollog 入表，commit 9954695）、`fp_ratio`（指纹×模型 token/char 系数表，commit 0b3a184——见 [指纹×模型系数表](context-engine.md#后记二指纹模型-tokenchar-系数表跨卡复用时-est-预判精度修正2026-12-06-同日收官commit-0b3a184用户提案)）。
 
 **必须守住的边界语义**（勿误读为"投影查表"）：
 
@@ -1842,5 +1882,5 @@ sessions 根下的 `render_chars.db`（WAL）现承载四类表：`render_chars`
 - 入表的收益点在**启动建映射**：toollog 冷读 47.05s → db 0.57-0.79s（~60-82×）；reasoning 剥离后 events.jsonl 54MB → ~10MB、load 13.27s → 6.27s（2.12×）。
 - 写侧双写：`record` = db INSERT OR REPLACE + 内存 + jsonl append（jsonl 保留：dashboard 回填/可读存档/回退兜底）；step/turn_end 事件带 `rsn`/`arsn` 标记 + `rsn_k`/`arsn_k` 键、不内联 reasoning（旧档无标记照常从 events 回放，双轨兼容）。
 - `tl_meta`：`done`（迁移完成标记，下次启动查表跳过 jsonl 解析）+ `pos`（字节水位——迁移后旧进程仍只写 jsonl，db 模式每次 load 按 pos 增量补扫）。备份 `toollog.jsonl.bak` 用 copyfile（copy2 的 copystat 在 Windows 锁源文件丢行）。
-
+- **`fp_ratio` 是例外：它不走"灌内存"模式**——低频（每模型每指纹一行）且查询点在 est 预判（非投影热路径，一次预判一次查），故 `_fp_ratio_get/_put` 直接走 db 连接；单行 SELECT/INSERT，量级可忽略。与上一条边界不冲突（热路径仍是内存）。
 

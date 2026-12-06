@@ -496,6 +496,11 @@ class Turn:
     recap: str = ""                                  # 一句话 recap（turn_end 异步生成：队友看板 + fc 折叠摘要行）
     changed: list = field(default_factory=list)      # 本轮文件变更清单 [{"file","change"}]（各步快照 diff 按
                                                      # 文件去重后写覆盖——webui answer 下补充渲染用）
+    before_turn_hint: str = ""                        # before_turn 钩子提示的固化文本（2026-12-06 缓存断点边界
+                                                      # 治理）：投影时从 _before_turn_hint(lazy callable) 收割后固化
+                                                      # 到本字段并落 turn_end 事件——历史轮渲染 _user_content 同款拼回，
+                                                      # 使上轮 user 在【轮内投影】与【归档渲染】逐字节一致（缓存断点
+                                                      # ②=上轮 user 的稳定锚）。旧档无此字段→空串，行为不变。
     _explore_seeds: list = field(default_factory=list)  # 外置探索旁车 seeds（spec s_7edebd56·运行时属性）：
                                                      # explore 过程不再 _seed_steps 落 events，改由投影组装时
                                                      # 内插（_explore_seeds_to_msgs，仅当前轮）——Turn 持久化
@@ -1318,9 +1323,12 @@ class Session:
 
     def _turn_end_event(self, turn: "Turn", **extra) -> dict:
         """构造 turn_end 事件：answer_reasoning 入表成功则剥离 + arsn 标记，失败保留原文。
-        调用方需先把 turn append 进 self.turns（键里的 turn_idx 取自 len(turns)-1）。"""
+         调用方需先把 turn append 进 self.turns（键里的 turn_idx 取自 len(turns)-1）。
+         before_turn_hint 固化落盘（2026-12-06 缓存断点边界治理）：投影时已收割的字符串
+         随 turn_end 落 events，读档 _replay_events 回填——上轮 user 归档渲染同款拼回。"""
         ev = {"event": "turn_end", "answer": turn.answer or "",
-              "summary": turn.summary or "", **extra}
+              "summary": turn.summary or "",
+              "before_turn_hint": getattr(turn, "before_turn_hint", "") or "", **extra}
         ar = turn.answer_reasoning or ""
         k = self._rsn_turn_key(len(self.turns) - 1)
         if self._event_path is not None and ar and self._rsn_put(
@@ -1566,6 +1574,7 @@ class Session:
                                "changes": [[tc.call_id, tc.changed] for tc in s.tool_calls if tc.changed]})
             events.append({"event": "turn_end", "answer": t.answer or "",
                            "answer_reasoning": t.answer_reasoning or "", "summary": t.summary or "",
+                           "before_turn_hint": getattr(t, "before_turn_hint", "") or "",
                            "changed": t.changed or []})   # 快照 diff 聚合（读档重放恢复 turn.changed）
         events.append({"event": "restore", "keep": keep})
 
@@ -1608,17 +1617,19 @@ class Session:
     # ========== 融合上下文（关键）==========
     # ========== assembly DSL v2：清单驱动投影 ==========
     # 默认装配清单（无声明 = 主 Agent / 未写 assembly 的路径）——与历史版硬编码投影顺序一致：
-    # system(人设) → rules(AGENTS/规则/技能，每轮重读) → history(滑动窗口+摘要 或 分档毕业)
-    # → ltm(长期记忆静态层) → user_message(当前轮) → steps(当前轮步骤) → tail.*(易变环境块拆段)。
-    # ltm 统一放在 history 之后：它偶发变化（agent 写记忆），越靠后变化时的缓存爆炸半径越小。
+    # system(人设) → rules(AGENTS/规则/技能，每轮重读) → ltm(长期记忆静态层)
+    # → history(滑动窗口+摘要 或 分档毕业) → user_message(当前轮) → steps(当前轮步骤) → tail.*(易变环境块拆段)。
+    # ltm 前移到 history 之前（2026-12-06 用户裁定·缓存断点边界治理）：轮边界时上轮并入 history，
+    # ltm 若留在 history 之后则每轮右移一位、前缀在 ltm 旧位置断裂（每轮付一次全量历史重写）。
+    # 前移后 ltm 位置恒定——只在 agent 写记忆时失效一次（低频），远低于每轮失效。
     # tail 拆平铺段（2026-09-01·用户提案：写死内容组装化）：time/system/plan/spec/episodic/remote
     # 各自可配顺序/开关/增删；旧 tail 段在 set_assembly_plan 自动展开（yml 兼容）。
     # recent_file 段（2026-09-07·用户提案：快照不再内嵌 tool result，独立段走装配）：steps 后、tail 前。
     _DEFAULT_ASSEMBLY_PLAN = [
         {"kind": "seg", "name": "system"},
         {"kind": "seg", "name": "rules"},
-        {"kind": "seg", "name": "history"},
         {"kind": "seg", "name": "ltm"},
+        {"kind": "seg", "name": "history"},
         {"kind": "seg", "name": "user_message"},
         {"kind": "seg", "name": "steps"},
         {"kind": "seg", "name": "recent_file"},
@@ -1749,7 +1760,7 @@ class Session:
         panic_win = self.panic_window or win   # 三层链（2026-11-10）：settings 显式 > 卡片 > 卡片窗口×2
         settle = self.fold_target()   # per-provider ratio（DeepSeek≈60x 折扣悬殊→配高如 0.95：晚折叠保前缀）
         fold_count = self._planned_fold
-        # 估算辅助：history 之后的段（ltm/当前轮/tail），循环外算一次（tail 含 episodic 召回，避免循环内反复 embed）。
+        # 估算辅助：history 之外的段（ltm 已前移·当前轮/tail），循环外算一次（tail 含 episodic 召回，避免循环内反复 embed）。
         # recent_file 段不计入（2026-09-07·段式化后语义不变）：rf 是轮内易变项（归档即消失），
         # 不该推动升档/折叠等不可逆历史压缩（用户裁定 2026-08-29）——_rf_stripped 兜底旧内嵌形态。
         rest = self._rf_stripped(self._seg_msgs_ltm() + self._seg_msgs_user_message()
@@ -1806,30 +1817,25 @@ class Session:
         """当前进行中轮的 user 消息（before_turn 钩子提示 merge 到 content 末尾）。"""
         if self._current is None:
             return []
-        _c = self._user_content(self._current)
         _bt = getattr(self._current, "_before_turn_hint", None)
         if callable(_bt):
             # before_turn 钩子惰性收割（2026-10-09 用户提案）：投影装配与钩子并行——
             # 渲染到本注入点才收割，deadline 从此刻起算（投影耗时不再叠加钩子等待）；
-            # 收割后固化为字符串（投影每步重建，二次渲染直接用，不重复等）
+            # 收割后固化到 before_turn_hint（2026-12-06 缓存断点边界治理：轮内/归档
+            # 同款拼接、上轮 user 逐字节一致），投影每步重建直接用固化值，不重复等。
             try:
                 _bt = _bt()
             except Exception as e:
                 from session import _LOG as _slog
                 _slog.warning("before_turn hint 收割失败（跳过注入）：%s", e)
                 _bt = None
-            self._current._before_turn_hint = _bt or ""
-        if _bt:
-            # 钩子注入 merge 化（2026-09-01·三区重构）：before_turn hint 不再独立成条——
-            # merge 到 user 消息 content 末尾（触发位置的上一条 = 当前轮 user）；跨轮变化
-            # 只影响本条（本来就在未命中区），消息形状由对话本体决定
-            if isinstance(_c, str):
-                _c = _c + "\n" + _bt
-            elif isinstance(_c, list):
-                _c = list(_c) + [{"type": "text", "text": "\n" + _bt}]
-            else:
-                _c = _bt
-        return [{"role": "user", "content": _c}]
+            self._current.before_turn_hint = _bt or ""
+            self._current._before_turn_hint = ""   # 清 lazy 句柄（幂等：二次渲染不再 callable）
+        elif isinstance(_bt, str) and _bt and not self._current.before_turn_hint:
+            # 外部直接固化了字符串（非钩子路径）：同步到持久化字段，保证 _user_content 读到
+            self._current.before_turn_hint = _bt
+        # hint 拼接下沉到 _user_content（轮内/归档统一入口，逐字节一致——缓存断点②稳定锚）
+        return [{"role": "user", "content": self._user_content(self._current)}]
 
     def _constr_step_msgs(self, step: Step, inline_snapshots: bool = True) -> list[dict]:
         """单个 step 的 full 形态定型渲染（施工投影缓冲 _constr_buf 的 append 单元）：
@@ -2982,6 +2988,7 @@ class Session:
         异常向上抛——msgs/sections 里留着已装配部分，调用方保底可用。"""
         plan = self.assembly_plan or self._DEFAULT_ASSEMBLY_PLAN
         self._hist_marks = []               # history 子段标记（_render_tiered_history/_history_window_msgs 填充）
+        self._cache_history_user_end_idx = -1   # 显式缓存断点②：history 段最后一条 user（上轮 user 稳定锚）
         run: list[dict] = []                # 系统信息 run 缓冲（各段 0/1 条消息）
         run_secs: list[tuple[str, list, str]] = []   # run 内各段 (段名, own msgs, meta)
         tail_frames: list = []              # 区3 图片桶（image_feed 帧 (data_url, ts)；2026-10-06 引入，
@@ -3086,6 +3093,16 @@ class Session:
                         continue
                     st = len(msgs)
                     msgs.extend(self._seg_msgs_history(item.get("mode"), msgs))
+                    # 显式缓存断点②（2026-12-06 用户裁定·缓存断点边界治理）：
+                    # history 段最后一条 user = 上轮 user，是跨轮 byte-stable 的稳定锚——
+                    # 上一轮它作为"当前轮 user"打过断点③，本轮平移进 history 后同一条消息同一字节，
+                    # 网关天然已缓存该前缀 → 本轮 s0 直接命中（预热语义，无需额外请求）。
+                    # 倒序找 history 段内最后一个 role=user（tiered 折叠后未必在段尾）。
+                    self._cache_history_user_end_idx = -1
+                    for _hi in range(len(msgs) - 1, st - 1, -1):
+                        if isinstance(msgs[_hi], dict) and msgs[_hi].get("role") == "user":
+                            self._cache_history_user_end_idx = _hi
+                            break
                     subs = [(nm, st + off, mt) for (nm, off, mt) in (self._hist_marks or [])]
                     if not subs:
                         subs = [("history段", st, "")]
@@ -3329,15 +3346,20 @@ class Session:
         """显式提示词缓存（OpenAI GPT-5.6+，2026-12-06 用户提案）：在【稳定段】末尾的
         消息上打 prompt_cache_breakpoint，使该处及之前的内容成为可复用前缀。
 
-        选点纪律（用户裁定「按稳定段边界自动打」）：
-          · 断点1 = 第一条 system 消息末尾（人设+rules+system ledger；byte-stable/append 前缀）；
-          · 断点2 = 当前轮 user 之前的最后一条消息末尾（= 折叠历史段尾部；档位 append-only
-            时前缀稳定，每轮只在尾部增量——缓存吃得住）；
-          · 跳过当前轮 user / steps / tail / recent_file（每轮必变，打了也不会命中，白烧写入费）。
+        选点纪律（2026-12-06 用户裁定·缓存断点边界治理，3 个断点 ≤ 官方 4 个上限）：
+          · 断点① = 第一条 system 消息末尾（人设+rules+ltm+system ledger；byte-stable 前缀）；
+          · 断点② = 上轮 user（history 段最后一条 user，_cache_history_user_end_idx）——
+            跨轮稳定锚：上一轮它作为「当前轮 user」打过断点③，本轮平移进 history 后是同一条
+            消息同一字节（hint 已固化），网关天然已缓存该前缀 → 本轮 s0 直接命中（预热语义，
+            无需额外预热请求）；
+          · 断点③ = 当前轮 user（uend-1，uend 是 user append 后的 len，故 uend-1 就是当前轮
+            user 本身——修正旧注释「user 之前的最后一条」的 Bug①）——为【下一轮的上轮 user】
+            预热：下一轮它平移进 history 成为断点②，两轮在同一条消息同一位置打标记，字节一致。
+          · 跳过 steps / tail / recent_file（每轮必变，打了也不会命中，白烧写入费）。
         仅在 llm.prompt_cache_mode=="explicit" 或 llm.prompt_cache_breakpoints==True 时介入；
         content 为 str 的转成单 text 内容块数组
         （OpenAI 显式断点必须挂在内容块上，不是 message 上）；已是 list 的直接在末块加标记；
-        幂等：已有断点标记的消息跳过（防重复装配叠加）。最多 2 个断点（≤ 官方 4 个上限）。
+        幂等：已有断点标记的消息跳过（防重复装配叠加）。
         """
         llm = getattr(self, "llm", None)
         if not llm or not msgs:
@@ -3349,17 +3371,21 @@ class Session:
         if not (_explicit or _mark_only):
             return
         _BP = {"mode": "explicit"}
-        # 候选消息索引：① 第一条 system ② history 段末尾（user_end_idx-1）
+        # 候选消息索引（按位置升序、去重）：① system ② 上轮 user ③ 当前轮 user
         candidates = []
         for i, m in enumerate(msgs):
             if isinstance(m, dict) and m.get("role") == "system":
                 candidates.append(i)
                 break
+        hidx = getattr(self, "_cache_history_user_end_idx", -1)
+        if 0 <= hidx < len(msgs):
+            candidates.append(hidx)
         uend = getattr(self, "_cache_user_end_idx", -1)
         if uend > 0:
-            j = min(uend, len(msgs)) - 1   # 当前轮 user 之前的最后一条
-            if j >= 0 and j not in candidates:
+            j = min(uend, len(msgs)) - 1   # 当前轮 user 本身（uend 是 append 后的 len）
+            if j >= 0:
                 candidates.append(j)
+        candidates = sorted(set(candidates))
         for idx in candidates:
             m = msgs[idx]
             if not isinstance(m, dict):
@@ -4557,20 +4583,34 @@ class Session:
     def _user_content(self, turn: "Turn"):
         """构造 user 消息内容。turn.images(用户贴图 data URL)→image_url 块(仅视觉模型)；
         user_message 里的  [图片 name 读取失败] (工具图/子agent委托)按当前模型 vision 投影。
-        非视觉模型收到贴图 → 文字占位（防 provider 400: content.type 只允许 text）。"""
+        非视觉模型收到贴图 → 文字占位（防 provider 400: content.type 只允许 text）。
+
+        before_turn hint 统一在此拼接（2026-12-06 缓存断点边界治理）：轮内投影
+        （_seg_msgs_user_message）与历史归档（_history_*_msgs / tiered 冻结渲染）都走本入口，
+        turn.before_turn_hint 非空即 merge 到 content 末尾——同一条 user 两种形态逐字节一致，
+        缓存断点②（上轮 user）才立得住。旧档 turn 无该字段→getattr 兜底空串，行为不变。"""
         text = self._project_imgs(turn.user_message)
-        if not turn.images:
-            return text
-        vision = getattr(getattr(self, "llm", None), "vision_supported", False)
-        blocks = list(text) if isinstance(text, list) else [{"type": "text", "text": text}]
-        if vision:
-            blocks.extend({"type": "image_url", "image_url": {"url": _norm_img_data_url(img)}}
-                          for img in turn.images)
-        else:
-            blocks.append({"type": "text", "text":
-                           f"[用户贴图 {len(turn.images)} 张，当前模型无视觉能力无法查看；"
-                           "如需理解图片内容，可委托视觉子 agent（agent_prompt('vision', ...) 并在 prompt 中带 <img>标签）]"})
-        return blocks
+        if turn.images:
+            vision = getattr(getattr(self, "llm", None), "vision_supported", False)
+            blocks = list(text) if isinstance(text, list) else [{"type": "text", "text": text}]
+            if vision:
+                blocks.extend({"type": "image_url", "image_url": {"url": _norm_img_data_url(img)}}
+                              for img in turn.images)
+            else:
+                blocks.append({"type": "text", "text":
+                               f"[用户贴图 {len(turn.images)} 张，当前模型无视觉能力无法查看；"
+                               "如需理解图片内容，可委托视觉子 agent（agent_prompt('vision', ...) 并在 prompt 中带 <img>标签）]"})
+            text = blocks
+        # before_turn hint merge 到 content 末尾（与轮内旧逻辑同款：str 直接拼接、list 加 text block）
+        _hint = getattr(turn, "before_turn_hint", "") or ""
+        if _hint:
+            if isinstance(text, str):
+                text = text + "\n" + _hint
+            elif isinstance(text, list):
+                text = list(text) + [{"type": "text", "text": "\n" + _hint}]
+            else:
+                text = _hint
+        return text
 
     def _summarize_text(self, text: str, limit: int, call_id: str) -> str:
         """按 limit 摘要工具结果文本；超限截断并在末尾标注 call_id，提示模型用 get_tool_detail 拉完整。"""
@@ -5475,7 +5515,8 @@ class Session:
                                    "call_ids": [tc.call_id for tc in step.tool_calls],
                            "changes": [[tc.call_id, tc.changed] for tc in step.tool_calls if tc.changed]})
                 s._emit_event({"event": "turn_end", "answer": t.answer,
-                               "answer_reasoning": t.answer_reasoning, "summary": t.summary})
+                               "answer_reasoning": t.answer_reasoning, "summary": t.summary,
+                               "before_turn_hint": getattr(t, "before_turn_hint", "") or ""})
             s.turns = old_turns
         else:
             # 无自己的事件流（普通新会话 / 刚 /branch 创建的分支）——分支时基底链即全部记忆
@@ -5670,7 +5711,8 @@ def _turn_from_dict(d: dict, toollog) -> Turn:
              images=d.get("images", []),
              snapshot_sha=d.get("snapshot_sha", ""),
              answer=d.get("answer", ""), answer_reasoning=d.get("answer_reasoning", ""),
-             summary=d.get("summary", ""))
+             summary=d.get("summary", ""),
+             before_turn_hint=d.get("before_turn_hint", "") or "")
     for s in d.get("steps", []):
         step = Step(reasoning=s.get("reasoning", ""))
         for tc in s.get("tool_calls", []):
@@ -5837,6 +5879,7 @@ def _replay_events(events: list) -> list:
                 if e.get("arsn") and e.get("arsn_k"):
                     cur._arsn_k = e["arsn_k"]   # 瞬时：answer_reasoning 在表里，load 后批量回填
                 cur.summary = e.get("summary", "")
+                cur.before_turn_hint = e.get("before_turn_hint", "") or ""   # 固化 hint 回填（旧档无→空串）
                 cur.changed = e.get("changed") or []   # 快照 diff 聚合（读档恢复——answer 补充渲染用）
                 turns.append(cur)
                 cur = None

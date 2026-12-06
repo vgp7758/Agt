@@ -565,7 +565,8 @@ _ASSEMBLY_TOGGLES = {"rules", "history", "ltm", "hooks", "tail"}
 _ASSEMBLY_ACTIONS = ("file", "dir", "cmd", "workflow", "text", "func", "tool", "image_feed")
 _ASSEMBLY_MUST = ("system", "user_message", "steps")
 # 段的默认相对顺序（必装段自动补插的位置基准；= session._DEFAULT_ASSEMBLY_PLAN 的段序）
-_ASSEMBLY_SEG_ORDER = ("system", "rules", "history", "ltm", "user_message", "steps", "tail")
+# ltm 前移到 history 前（2026-12-06·缓存断点边界治理）：与 session 默认清单同步。
+_ASSEMBLY_SEG_ORDER = ("system", "rules", "ltm", "history", "user_message", "steps", "tail")
 _ASSEMBLY_HISTORY_MODES = ("tiered", "window", "full")
 # steps 段的尾段注入模式（用户提案 2026-09-02，演进自单点全局）：reminder=求值合并→
 # <system-reminder> 包裹并入末条 content（默认，三区重构语义）；reasoning=作为思考链一部分注入

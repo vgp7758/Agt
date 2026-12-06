@@ -3,7 +3,8 @@
 覆盖：
   1. _parse_assembly 解析：纯段名清单、history 模式、动作项(dict)、必装段自动补插、hooks 移除
   2. _apply_assembly_overrides：seg=off 剔除 / seg=on 补插 / history=window 改模式
-  3. Session 默认清单等价：空 session（无声明）投影 = system+rules+history+ltm+user+steps+tail 顺序
+   3. Session 默认清单等价：空 session（无声明）投影 = system+rules+ltm+history+user+steps+tail 顺序
+      （ltm 前移到 history 前·2026-12-06 缓存断点治理：与 system/rules 连续合并进头部一条 system）
   4. 动作项求值：file/dir/cmd/text 注入 + once 缓存 + turn 每次重求
   5. history 三态：window/full/tiered(无预算退化 full)
   6. 子 Agent hooks 默认 off、显式声明则 on
@@ -82,12 +83,15 @@ except Exception as e:
 s._time_provider = lambda: "TIME_BLOCK"
 msgs = s.messages_for_llm()
 content = " || ".join(str(m.get("content")) for m in msgs)
-check("头部系统信息合并成一条", msgs[0]["role"] == "system"
-      and msgs[0]["content"] == "TESTPERSONA\n\nRULES_BLOCK", str(msgs[0])[:120])
+check("头部系统信息合并成一条（含前移的 ltm）", msgs[0]["role"] == "system"
+      and "TESTPERSONA" in msgs[0]["content"] and "RULES_BLOCK" in msgs[0]["content"]
+      and "LTM_BLOCK" in msgs[0]["content"], str(msgs[0])[:120])
 check("静态块无 <system-reminder>、无 [assembly: 前缀",
       "<system-reminder>" not in msgs[0]["content"] and "[assembly:" not in content)
 check("rules 在 history 前", content.index("RULES_BLOCK") < content.index("早"), "")
-check("ltm 独立成条且裸内容", any(m["role"] == "system" and m["content"] == "LTM_BLOCK" for m in msgs))
+check("ltm 前移后在 history 前、并入头部裸 system 块",
+      content.index("LTM_BLOCK") < content.index("早")
+      and any(m["role"] == "system" and "LTM_BLOCK" in str(m["content"]) for m in msgs))
 check("tail 动态块 = user role + <system-reminder> 组（防 DeepSeek system 规范化断缓存）",
       msgs[-1]["role"] == "user"
       and msgs[-1]["content"].startswith("<system-reminder>") and "TIME_BLOCK" in msgs[-1]["content"],

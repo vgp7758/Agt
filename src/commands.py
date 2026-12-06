@@ -401,6 +401,7 @@ def _cmd_merge(ctx: CommandContext, args):
         lines.append(_json.dumps({"event": "turn_end", "answer": t.answer or "",
                                   "answer_reasoning": t.answer_reasoning or "",
                                   "summary": t.summary or "", "changed": t.changed or [],
+                                  "before_turn_hint": getattr(t, "before_turn_hint", "") or "",
                                   "merged_from": sess.name or sdir.name}, ensure_ascii=False))
     with open(top_dir / "events.jsonl", "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")

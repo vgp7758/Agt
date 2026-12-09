@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -64,12 +65,15 @@ class _ToolLogStore:
     """同进程同 sessions_root 的 ToolLog 共享一份数据：_data + 落盘路径 + 各前缀 counter。
 
     lock 保护 data/counters/path 读写与 jsonl append——多 session 线程并发 record 时
-    行序不交错（修复旧实现多实例各自 open append 同一文件的潜在交错）。"""
+    行序不交错（修复旧实现多实例各自 open append 同一文件的潜在交错）。
+
+    惰性口径（内存治理 2026-12-07）：lazy=True 时 _data 只驻留近期轮预载集 + 少量热条目，
+    其余条目 get/view miss → 按主键查 db → lru（LRU 缓存，容量 _TL_LRU_CAP）。"""
     __slots__ = ("data", "path", "counters", "lock", "loaded",
-                 "db_lock", "db_done", "db_bad")
+                 "db_lock", "db_done", "db_bad", "lazy", "lru")
 
     def __init__(self):
-        self.data: dict[str, dict] = {}       # call_id -> entry（全 repo 共享）
+        self.data: dict[str, dict] = {}       # call_id -> entry（全 repo 共享；lazy 态只含预载集）
         self.path: Optional[Path] = None      # 绑定的共享 jsonl 路径
         self.counters: dict[str, int] = {}    # prefix（可为 ""）-> 已用最大序号 N
         self.lock = threading.RLock()
@@ -78,6 +82,9 @@ class _ToolLogStore:
         self.db_lock = threading.RLock()      # 串行化本 store 的 db 句柄重建（与 lock 分开，避免长写阻塞投影）
         self.db_done: Optional[bool] = None   # None=未查 / True=已迁移（读写走 db）/ False=未迁移（走 jsonl）
         self.db_bad = False                   # db 不可用（损坏/无权限）→ 本 store 生命周期内降级 jsonl
+        # —— 惰性查表（2026-12-07 内存治理）——
+        self.lazy = False                     # True=db 惰性模式：data 只驻留预载集，miss 走 _lazy_fetch
+        self.lru: "OrderedDict[str, dict]" = OrderedDict()   # 查表命中的热条目缓存（FIFO 逐出）
 
 
 _STORES: dict[str, "_ToolLogStore"] = {}
@@ -112,6 +119,7 @@ def store_for(sessions_root) -> _ToolLogStore:
 TL_DB_NAME = "render_chars.db"           # 与 session.py 的 step_rsn/turn_rsn 同库（WAL 多连接安全）
 TL_MIGRATE_MIN_BYTES = 5 * 1024 * 1024   # jsonl 超过此体积才自动起后台迁移线程
 TL_BATCH = 2000                          # 迁移/读表每批行数
+_TL_LRU_CAP = 1000                       # 惰性查表 LRU 缓存容量（条；热条目驻留上限）
 _TL_DDL = (
     "CREATE TABLE IF NOT EXISTS toollog("
     "call_id TEXT PRIMARY KEY, name TEXT, arguments TEXT, result TEXT,"
@@ -241,24 +249,57 @@ def _tl_sync_tail(conn, jsonl_path, stats=None) -> int:
     return newpos
 
 
-def _store_fill_from_db(conn, st) -> int:
-    """把 toollog 表整批读入共享 store（arguments 还原 + counter 按 call_id 推导）。返回读入行数。"""
+def _store_fill_counters(conn, st) -> int:
+    """只扫 call_id 单列恢复各前缀 counter（惰性口径下 arguments/result 不再整表读入，
+    counter 必须仍按全表推导——否则 next_id 与表内既有 id 撞号）。返回扫描行数。"""
     n = 0
-    cur = conn.execute(f"SELECT {_TL_COLS} FROM toollog")
+    cur = conn.execute("SELECT call_id FROM toollog")
     while True:
         rows = cur.fetchmany(TL_BATCH)
         if not rows:
             break
-        for row in rows:
-            e = _row_to_entry(row)
-            if e is None:
-                continue
-            cid = e["call_id"]
-            st.data[cid] = e
-            pfx, k = _split_call_id(cid)
+        for (cid,) in rows:
+            pfx, k = _split_call_id(str(cid or ""))
             if k > 0:
                 st.counters[pfx] = max(st.counters.get(pfx, 0), k)
-        n += len(rows)
+            n += 1
+    return n
+
+
+def _store_fill_from_db(conn, st, preload_ids=None) -> int:
+    """把 toollog 表读入共享 store（arguments 还原 + counter 按 call_id 推导）。返回读入行数。
+
+    惰性口径（内存治理 2026-12-07）：preload_ids 非 None → 只预载这些 call_id（近期轮引用集），
+    置 st.lazy=True——其余条目 get/view miss 时按主键查 db 进 LRU，不再全表驻留内存；
+    counter 仍按全表 call_id 单列扫描恢复。
+    preload_ids=None → 整表读入（旧行为；测试/工具/非 session 调用方兼容）。"""
+    total = _store_fill_counters(conn, st)
+    if preload_ids is None:
+        n = 0
+        cur = conn.execute(f"SELECT {_TL_COLS} FROM toollog")
+        while True:
+            rows = cur.fetchmany(TL_BATCH)
+            if not rows:
+                break
+            for row in rows:
+                e = _row_to_entry(row)
+                if e is None:
+                    continue
+                st.data[e["call_id"]] = e
+                n += 1
+        return n
+    st.lazy = True
+    ids = [str(c) for c in (preload_ids or []) if c]
+    n = 0
+    for i in range(0, len(ids), TL_BATCH):
+        chunk = ids[i:i + TL_BATCH]
+        ph = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+                f"SELECT {_TL_COLS} FROM toollog WHERE call_id IN ({ph})", chunk):
+            e = _row_to_entry(row)
+            if e is not None and e["call_id"] not in st.data:
+                st.data[e["call_id"]] = e
+                n += 1
     return n
 
 
@@ -544,12 +585,96 @@ class ToolLog:
             self._buffer[call_id] = entry
         return entry
 
+    def result_len_map(self, call_ids) -> dict:
+        """批量取 result 长度映射 {call_id: len}（_shape_weight_tables 体量预扫描用——
+        惰性口径下逐条 get() 会变成 ~3 万次点查 + LRU 抖动，改一条 SQL IN 批量取）。
+        非惰性模式直接 dict 查驻留集；db 不可用/表 miss 的 id 回退驻留集；仍无 → 不在映射
+        （调用方按 0 处理，与 get() 返回 None 的旧口径一致）。"""
+        ids = [str(c) for c in (call_ids or []) if c]
+        if not ids:
+            return {}
+        st = self._store
+        out: dict = {}
+        if st is None:
+            return out
+        if not st.lazy:
+            for cid in ids:
+                e = st.data.get(cid)
+                if e is not None:
+                    out[cid] = len(str(e.get("result") or ""))
+            return out
+        conn = _tl_db(st.path.parent, create=False) if (st.path is not None and not st.db_bad) else None
+        if conn is not None:
+            with st.db_lock:
+                for i in range(0, len(ids), TL_BATCH):
+                    chunk = ids[i:i + TL_BATCH]
+                    ph = ",".join("?" for _ in chunk)
+                    try:
+                        for cid, ln in conn.execute(
+                                f"SELECT call_id, length(result) FROM toollog "
+                                f"WHERE call_id IN ({ph})", chunk):
+                            out[str(cid)] = int(ln or 0)
+                    except Exception:
+                        break
+        for cid in ids:            # 表 miss（未入表/坏行）回退驻留集
+            if cid not in out:
+                e = st.data.get(cid)
+                if e is not None:
+                    out[cid] = len(str(e.get("result") or ""))
+        return out
+
+    def _lazy_fetch(self, call_id: str) -> Optional[dict]:
+        """惰性口径 get/view miss 时的查表：LRU 先查 → db 主键查 → 命中入 LRU（容量 _TL_LRU_CAP）。
+        非惰性口径 / 无 db（未迁移/db_bad）/ 查询失败 → None（调用方按原 miss 语义走占位）。"""
+        st = self._store
+        if st is None or not st.lazy or not call_id:
+            return None
+        with st.lock:
+            e = st.lru.get(call_id)
+            if e is not None:
+                st.lru.move_to_end(call_id)   # 热条目续命
+                return e
+        if st.path is None or st.db_bad:
+            return None
+        conn = _tl_db(st.path.parent, create=False)
+        if conn is None:
+            return None
+        try:
+            with st.db_lock:
+                row = conn.execute(
+                    f"SELECT {_TL_COLS} FROM toollog WHERE call_id=?", (call_id,)).fetchone()
+        except Exception:
+            return None
+        e = _row_to_entry(row) if row else None
+        if e is None:
+            return None
+        with st.lock:
+            st.lru[call_id] = e
+            while len(st.lru) > _TL_LRU_CAP:
+                st.lru.popitem(last=False)    # 逐出最旧（最先插入且未再命中）
+        return e
+
+    def _merged_entries(self) -> list:
+        """全量视图（to_list/search/__len__ 用）：惰性口径下 data（预载集）+ lru（查表热条目）去重合并。
+        注意：惰性口径不保证覆盖表内全部历史条目——search/to_list 的可见范围=预载集+热条目。"""
+        st = self._store
+        if st is None or not st.lazy:
+            return list(self._data.values())
+        with st.lock:
+            seen = set(self._data)
+            return list(self._data.values()) + [e for cid, e in st.lru.items() if cid not in seen]
+
     def get(self, call_id: str) -> Optional[dict]:
-        return self._data.get(call_id)
+        e = self._data.get(call_id)
+        if e is not None:
+            return e
+        return self._lazy_fetch(call_id)
 
     def view(self, call_id: str) -> tuple:
-        """召回 (name, arguments, result)；缺失返回占位（兜底防崩）。"""
+        """召回 (name, arguments, result)；缺失返回占位（兜底防崩）。惰性口径 miss 先查表。"""
         e = self._data.get(call_id)
+        if e is None:
+            e = self._lazy_fetch(call_id)
         if not e:
             return ("(详情已失效)", {}, "")
         return (e["name"], e.get("arguments", {}), e.get("result", ""))
@@ -557,12 +682,13 @@ class ToolLog:
     def search(self, keywords, max_hits=20) -> list:
         """按关键字在 name/arguments/result 里子串匹配初筛（Agentic RAG 第一阶段，无 LLM）。
         返回 [(entry, [命中的关键字])]，最多 max_hits 条。（共享 store 含其它 session 记录，
-        与旧「整表 load 进各实例」的可见范围一致；按会话过滤由调用方按 call_id 前缀做。）"""
+        与旧「整表 load 进各实例」的可见范围一致；按会话过滤由调用方按 call_id 前缀做。
+        惰性口径下扫描范围=预载集+LRU 热条目，非全表——历史深处条目搜不到属预期降级。）"""
         kws = [k for k in (keywords or []) if k]
         if not kws:
             return []
         hits = []
-        for e in self._data.values():
+        for e in self._merged_entries():
             text = (e["name"] + " " + json.dumps(e.get("arguments", {}), ensure_ascii=False)
                     + " " + (e.get("result", "") or ""))
             matched = [k for k in kws if k in text]
@@ -571,10 +697,14 @@ class ToolLog:
         return hits[:max_hits]
 
     def __len__(self):
-        return len(self._data)
+        st = self._store
+        if st is None or not st.lazy:
+            return len(self._data)
+        with st.lock:
+            return len(self._data) + sum(1 for c in st.lru if c not in self._data)
 
     def to_list(self) -> list:
-        return list(self._data.values())
+        return self._merged_entries()
 
     # ========== JSONL 落盘 ==========
     def set_path(self, path: Path):
@@ -626,12 +756,20 @@ class ToolLog:
 
     def _flush_all(self):
         """把共享 store 的 entry 全量写入文件（建立或重建）。须持 store.lock。
-        文件不存在（新 repo 首次）时 store 里只有本 session 已并入的记录，直接写即可。"""
+        文件不存在（新 repo 首次）时 store 里只有本 session 已并入的记录，直接写即可。
+
+        惰性口径兜底：st.data 只驻留近期预载集——需要全量重建文件时先临时从 db 整表补齐
+        （否则重建出的 jsonl 缺历史条目）。罕见路径（文件被删/首次建立），内存尖峰可接受。"""
         st = self._store
         path = st.path if st is not None else None
         if path is None:
             return
         try:
+            if st.lazy and self.db_mode():
+                conn = self._tl_store_conn(create=False)
+                if conn is not None:
+                    with st.db_lock:
+                        _store_fill_from_db(conn, st)
             with open(path, "w", encoding="utf-8") as f:
                 for e in st.data.values():
                     f.write(json.dumps(e, ensure_ascii=False) + "\n")
@@ -690,13 +828,17 @@ class ToolLog:
                 _LOGGER.warning("toollog 写表失败（本 store 降级 jsonl）", exc_info=True)
                 return False
 
-    def load_from_jsonl(self, path: Path):
+    def load_from_jsonl(self, path: Path, preload_ids=None):
         """整表恢复共享 store（恢复各前缀 counter）。同 store 只整表读一次——第二个及以后的
         session 实例直接复用（内存治理：不再每实例整表读一遍）。假定调用方随后会 set_path 同一路径。
 
         toollog 入表（2026-12-06）：tl_meta 有 done 标记 → 改从 toollog 表整批读入（秒级），
         跳过 jsonl 解析；无标记 / db 不可用 → 与旧实现完全一致的 jsonl 路径，并在末尾对
-        超阈值 jsonl 起后台迁移线程（下次启动即走表）。"""
+        超阈值 jsonl 起后台迁移线程（下次启动即走表）。
+
+        惰性口径（2026-12-07 内存治理）：preload_ids 非 None（且 db 模式）→ 只预载这些
+        call_id（近期轮引用集），其余 get/view miss 时按主键查 db 进 LRU——整表 arguments/
+        result 不再驻留内存。None → 整表读入（旧行为）。"""
         p = Path(path)
         self.bind(p.parent)           # buffer 先并入（旧实现 load 不清 _data，旧记录保留）
         st = self._store
@@ -708,9 +850,10 @@ class ToolLog:
                 try:
                     conn = self._tl_store_conn(create=True)
                     _tl_sync_tail(conn, p)
-                    n = _store_fill_from_db(conn, st)
+                    n = _store_fill_from_db(conn, st, preload_ids=preload_ids)
                     st.loaded = True
-                    _LOGGER.info("toollog 从 db 恢复 %d 条（%s）", n, p.parent)
+                    _LOGGER.info("toollog 从 db 恢复 %d 条（%s%s）", n, p.parent,
+                                 "，惰性模式：只预载近期引用集" if preload_ids is not None else "")
                     return
                 except Exception:
                     st.db_bad = True

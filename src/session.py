@@ -1394,18 +1394,36 @@ class Session:
         return ev
 
     def _fill_reasoning_from_db(self):
-        """load 回放后回填：事件里被剥离的 reasoning 从共享表批量查回。
+        """load 回放后回填：事件里被剥离的 reasoning 从共享表批量查回（惰性口径，内存治理）。
+        分段回填：最近 recent_window_turns 轮 → 全文（投影高频、CoT 价值最高）；更早轮 → 只填
+        预计算 tail 列（末句），并打 _rsn_lazy 标记——投影点（_hist_reasoning/_rz）见标记不再
+        二次压缩，recall_turn 展开时由 _rsn_expand 按需查全文回填。历史 reasoning 大头不再驻留内存。
         miss/查表失败 → warning + 留空（与存档坏行跳过同级容忍，不阻塞 load）。"""
-        pending_s: list = []   # [(key, Step)]
-        pending_t: list = []   # [(key, Turn)]
-        for t in self.turns:
+        first_recent = max(0, len(self.turns) - max(0, int(self.recent_window_turns or 0)))
+        pfx = self._rsn_prefix()
+        pending_s: list = []   # [(key, Step, recent)]
+        pending_t: list = []   # [(key, Turn, recent)]
+        for i, t in enumerate(self.turns):
+            recent = i >= first_recent
             ak = getattr(t, "_arsn_k", "")
             if ak and not t.answer_reasoning:
-                pending_t.append((ak, t))
-            for st in (t.steps or []):
+                pending_t.append((ak, t, recent))
+            elif not recent and t.answer_reasoning and not ak and pfx:
+                # 内联惰性化（2026-12-07 内存治理）：旧档内联原文（无 rsn 标记——剥离改造前
+                # 写入的轮）按 <prefix>-t<i> 重算键查表（backfill_reasoning_db 已补录同口径键）；
+                # 命中 → tail 替换 + 惰性标记（原文仍在 events.jsonl，recall 可展开找回）；
+                # miss → 保留内联（未被补录覆盖的旧档，行为不变）。
+                pending_t.append((f"{pfx}-t{i}", t, False))
+            for j, st in enumerate(t.steps or []):
                 sk = getattr(st, "_rsn_k", "")
                 if sk and not st.reasoning:
-                    pending_s.append((sk, st))
+                    pending_s.append((sk, st, recent))
+                elif not recent and st.reasoning and not sk and pfx:
+                    # 内联惰性化（step 口径同上；键=首 call_id / 合成 <prefix>-t<i>-s<j>，
+                    # 与 backfill 脚本及 _rsn_step_key 写入口径一致）
+                    cids = [tc.call_id for tc in (st.tool_calls or [])]
+                    k2 = str(cids[0]) if cids else f"{pfx}-t{i}-s{j}"
+                    pending_s.append((k2, st, False))
         if not pending_s and not pending_t:
             return
         # 跨 root 语义化分支：基底层的 reasoning 写在其自身 sessions 根的库里，需连带着查。
@@ -1418,41 +1436,99 @@ class Session:
             return
 
         def _batch(table: str, pending: list, attr: str):
-            got: dict = {}
-            for i in range(0, len(pending), 500):
-                chunk = pending[i:i + 500]
-                need = [x[0] for x in chunk]
-                ph = ",".join("?" for _ in need)
-                for conn in conns:
-                    if not need:
-                        break
-                    try:
-                        for k, r in conn.execute(
-                                f"SELECT k, reasoning FROM {table} WHERE k IN ({ph})", need):
-                            got[k] = r or ""
-                    except Exception as e:
-                        # 跨 root 分支的基底库可能没建过表（create=False）——静默跳过，非故障
-                        if "no such table" not in str(e).lower():
-                            _LOG.warning("reasoning 回填查询失败（%s）：%s", table, e)
-                    need = [k for k in need if k not in got]   # 本库命中即不再查后续库
+            recent_p = [x for x in pending if x[2]]
+            tail_p = [x for x in pending if not x[2]]
+
+            def _query(keys: list, col: str) -> dict:
+                """按列批量查（500/批，跨 root 逐库、命中即停）。列不存在（旧库形态）→ 空结果。"""
+                out: dict = {}
+                for i in range(0, len(keys), 500):
+                    chunk = keys[i:i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    need = list(chunk)
+                    for conn in conns:
+                        if not need:
+                            break
+                        try:
+                            for k, r in conn.execute(
+                                    f"SELECT k, {col} FROM {table} WHERE k IN ({ph})", need):
+                                out[k] = r
+                        except Exception as e:
+                            # 跨 root 分支的基底库可能没建过表（create=False）——静默跳过，非故障
+                            if "no such" not in str(e).lower():
+                                _LOG.warning("reasoning 回填查询失败（%s.%s）：%s", table, col, e)
+                            need = [k for k in need if k not in out]   # 本库命中即不再查后续库
+                return out
+
+            got: dict = {}     # k -> (value, is_tail)
+            if recent_p:       # 近期轮：全文口径
+                for k, r in _query([x[0] for x in recent_p], "reasoning").items():
+                    if r:
+                        got[k] = (r, False)
+            if tail_p:         # 更早轮：tail 口径（tail 空 → 查全文现算末句，同样按 tail 标记）
+                tk = [x[0] for x in tail_p]
+                tmap = _query(tk, "tail")
+                empty = [k for k in tk if not (tmap.get(k) or "")]
+                if empty:
+                    for k, r in _query(empty, "reasoning").items():
+                        if r:
+                            tmap[k] = condense_to_last_sentence(r)
+                for k, v in tmap.items():
+                    if v:
+                        got[k] = (v, True)
             miss = 0
-            for k, obj in pending:
-                v = got.get(k)
+            for k, obj, recent in pending:
+                v, is_tail = got.get(k) or (None, False)
                 if v:
                     setattr(obj, attr, v)
+                    if is_tail:
+                        obj.__dict__["_rsn_lazy"] = 1   # 投影点认 tail 不再压缩；键滞留供 _rsn_expand 展开
+                        # 内联惰性化对象原本无键 → 补写重算键（标记对象已有，幂等覆盖同值）
+                        obj.__dict__["_arsn_k" if table == "turn_rsn" else "_rsn_k"] = k
+                    else:
+                        obj.__dict__.pop("_rsn_k", None)
+                        obj.__dict__.pop("_arsn_k", None)
                 else:
                     miss += 1
+                    obj.__dict__.pop("_rsn_k", None)
+                    obj.__dict__.pop("_arsn_k", None)
             if miss:
                 _LOG.warning("reasoning 回填 miss：%s %d/%d 条（表内无此键）",
                              table, miss, len(pending))
 
         _batch("step_rsn", pending_s, "reasoning")
         _batch("turn_rsn", pending_t, "answer_reasoning")
-        # 瞬时键不滞留（避免随 Turn 被外部序列化时带出内部字段）
-        for _, obj in pending_s:
+
+    def _rsn_expand(self, table: str, obj, attr: str, write_back: bool = True) -> str:
+        """惰性 reasoning 按需展开（_fill_reasoning_from_db tail 口径回填的历史对象，带 _rsn_lazy 标记）：
+        按键查 step_rsn/turn_rsn 取全文。命中 → write_back 时回填 obj 并清标记/键（此后投影对它
+        照常 condense→tail，逐字节不变）；未命中/表不可用/未标记 → 返回当前值（tail 或原文）。
+        recall_turn contains_reasoning=True 展开历史轮 reasoning 用（展示路径 to_history 不展开，
+        tail 即渲染口径——避免 webui 轮询把全文拉回内存）。"""
+        cur = getattr(obj, attr, "") or ""
+        if not getattr(obj, "_rsn_lazy", 0):
+            return cur
+        k = getattr(obj, "_rsn_k", "") or getattr(obj, "_arsn_k", "")
+        full = ""
+        if k:
+            roots = [None] + list(getattr(self, "_rsn_extra_roots", ()) or ())
+            for r in roots:
+                conn = self._rsn_db(r, create=False)
+                if conn is None:
+                    continue
+                try:
+                    row = conn.execute(f"SELECT reasoning FROM {table} WHERE k=?", (k,)).fetchone()
+                    if row and row[0]:
+                        full = row[0]
+                        break
+                except Exception:
+                    continue
+        if full and write_back:
+            setattr(obj, attr, full)
+            obj.__dict__.pop("_rsn_lazy", None)
             obj.__dict__.pop("_rsn_k", None)
-        for _, obj in pending_t:
             obj.__dict__.pop("_arsn_k", None)
+        return full or cur
 
     def record_snapshot(self, sha: str, git_head: str = ""):
         """记录工作区快照 sha（+ 用户真仓库 HEAD，rewind 撞车检测用）到当前 turn。agent 打快照后调用。"""
@@ -1752,13 +1828,17 @@ class Session:
             return self._history_tiered_msgs(prefix_msgs or [])
         return self._history_window_msgs()
 
-    def _hist_reasoning(self, text: str, rcap: int = None) -> str:
+    def _hist_reasoning(self, text: str, rcap: int = None, obj=None) -> str:
         """历史轮（非当前轮）reasoning 瘦身（用户裁定 2026-12-06）：历史轮成果已沉淀为 answer 与
         工具调用，reasoning 膨胀快、对当前轮 CoT 价值有限——开关 condense_history_reasoning
         （settings.json，默认开）→ 只保留最后一句；关 → 旧行为（rcap 截断：档2+ 带"完整可 recall"标注）。
         当前轮 reasoning 恒全量（CoT 价值最高）——本方法只用于历史轮投影点。
-        存档（events.jsonl）不受影响，完整 reasoning 仍可 recall_turn 找回。"""
+        存档（events.jsonl）不受影响，完整 reasoning 仍可 recall_turn 找回。
+        惰性回填标记（obj 带 _rsn_lazy=1，内存治理）：text 已是预计算 tail——原样返回。
+        不再压缩（tail 只含一个句末标点，按末句口径二次压缩会误空），rcap 同样不适用。"""
         if not text:
+            return text
+        if obj is not None and getattr(obj, "_rsn_lazy", 0):
             return text
         try:
             if config.load_condense_history_reasoning():
@@ -1787,7 +1867,7 @@ class Session:
             if t.answer:
                 a_msg = {"role": "assistant", "content": t.answer}
                 if t.answer_reasoning:
-                    a_msg["reasoning_content"] = self._hist_reasoning(t.answer_reasoning)
+                    a_msg["reasoning_content"] = self._hist_reasoning(t.answer_reasoning, obj=t)
                 out.append(a_msg)
         if marks is not None and recent:
             marks.append((f"近窗口历史({len(recent)}轮)", _rw_start, ""))
@@ -1802,7 +1882,7 @@ class Session:
             if t.answer:
                 a_msg = {"role": "assistant", "content": t.answer}
                 if t.answer_reasoning:
-                    a_msg["reasoning_content"] = self._hist_reasoning(t.answer_reasoning)
+                    a_msg["reasoning_content"] = self._hist_reasoning(t.answer_reasoning, obj=t)
                 out.append(a_msg)
         return out
 
@@ -2818,31 +2898,39 @@ class Session:
         _fold_deep = config.load_fold_deep_tools()
         _cond_r = config.load_condense_history_reasoning()   # 瘦身开关：估算口径与实际渲染一致（否则 reasoning 高估 → 升档/折叠偏早）
 
-        def _rz(s) -> int:   # reasoning 估算长度（开关开 → 按末句口径）
+        def _rz(s, obj=None) -> int:   # reasoning 估算长度（开关开 → 按末句口径）
             s = s or ""
-            return len(condense_to_last_sentence(s)) if (s and _cond_r) else len(s)
+            if not s:
+                return 0
+            if getattr(obj, "_rsn_lazy", 0):   # 已是 tail 口径：不再压缩（二次压缩会误空 → 严重低估）
+                return len(s)
+            return len(condense_to_last_sentence(s)) if _cond_r else len(s)
 
         def _cap_at(lv: int) -> int:
             return max(self.detail_base >> max(0, lv - 1), DETAIL_FLOOR)
 
         _w_sum = [0] * (n + 1)    # 轮 i 折进结构摘要段的体量（字符近似）
         _w_tier = [0] * (n + 1)   # 轮 i 在阶梯档（raw / 折深按 bs 档位）的体量
+        # 惰性口径（2026-12-07）：result 长度一次批量取（IN 分批 SQL）——逐条 toollog.get()
+        # 在惰性 store 上会变成全表 ~3 万次 db 点查 + LRU 抖动
+        _rlen = self.toollog.result_len_map(
+            tc.call_id for _t in self.turns for _st in (_t.steps or [])
+            for tc in (_st.tool_calls or []))
         for i in range(n):
             _t = self.turns[i]
-            _bn = len(_t.user_message or "") + len(_t.answer or "") + _rz(_t.answer_reasoning)
+            _bn = len(_t.user_message or "") + len(_t.answer or "") + _rz(_t.answer_reasoning, _t)
             _w_sum[i + 1] = _w_sum[i] + _bn + 60          # 摘要块包装
             _lv = (_bisect.bisect_right(bs, i) + 1) if bs else 1
             _cap = _cap_at(_lv)
             _deep = _fold_deep and _lv > self.max_level
             _tn = _bn
             for _st in _t.steps:
-                _tn += _rz(_st.reasoning)
+                _tn += _rz(_st.reasoning, _st)
                 for _tc in _st.tool_calls:
                     if _deep:
                         _tn += 24                          # 折成一行标注
                     else:
-                        _e = self.toollog.get(_tc.call_id)
-                        _tn += min(len((_e or {}).get("result") or ""), _cap) + 80
+                        _tn += min(_rlen.get(_tc.call_id, 0), _cap) + 80
             _w_tier[i + 1] = _w_tier[i] + _tn
         _pre_chars = sum(len(str(m.get("content") or "")) for m in prefix)
         return _w_sum, _w_tier, _pre_chars
@@ -3620,7 +3708,8 @@ class Session:
             if turn.answer:
                 a_msg = {"role": "assistant", "content": turn.answer}
                 if turn.answer_reasoning:
-                    a_msg["reasoning_content"] = self._hist_reasoning(turn.answer_reasoning, rcap=rcap)
+                    a_msg["reasoning_content"] = self._hist_reasoning(turn.answer_reasoning,
+                                                                     rcap=rcap, obj=turn)
                 msgs.append(a_msg)
         self._frozen_renders[turn_idx] = (key, msgs)
         return msgs
@@ -3876,7 +3965,7 @@ class Session:
                 a = {"role": "assistant", "content": turn.answer}
                 ar = (turn.answer_reasoning or "")
                 if ar:
-                    a["reasoning_content"] = self._hist_reasoning(ar, rcap=rcap)
+                    a["reasoning_content"] = self._hist_reasoning(ar, rcap=rcap, obj=turn)
                 msgs.append(a)
         return sum(self._count_chars([m]) for m in msgs)
 
@@ -4868,7 +4957,8 @@ class Session:
                     a_msg["reasoning_content"] = step.reasoning   # 当前轮原样（CoT 价值最高，用户裁定 2026-12-06）
                 else:
                     # 历史轮：瘦身开关（默认开=只留末句）/ 关时按档位 rcap 截断（档2+）
-                    a_msg["reasoning_content"] = self._hist_reasoning(step.reasoning, rcap=rcap)
+                    a_msg["reasoning_content"] = self._hist_reasoning(step.reasoning, rcap=rcap,
+                                                                     obj=step)
             msgs.append(a_msg)
             for i, tc in enumerate(live_tcs):
                 _n, _a, result = self.toollog.view(tc.call_id)
@@ -5304,7 +5394,8 @@ class Session:
         if tools == "full":
             for step in t.steps:
                 if contains_reasoning and step.reasoning:
-                    lines.append(f"  💭 {step.reasoning}")
+                    # 惰性 tail 轮按需查表展开全文（write_back：展开后投影口径不变，见 _rsn_expand）
+                    lines.append(f"  💭 {self._rsn_expand('step_rsn', step, 'reasoning')}")
                 for tc in step.tool_calls:
                     name, a, r = self.toollog.view(tc.call_id)
                     args_s = json.dumps(a, ensure_ascii=False)
@@ -5313,7 +5404,7 @@ class Session:
             names = []
             for step in t.steps:
                 if contains_reasoning and step.reasoning:
-                    lines.append(f"  💭 {step.reasoning}")
+                    lines.append(f"  💭 {self._rsn_expand('step_rsn', step, 'reasoning')}")
                 for tc in step.tool_calls:
                     names.append(self.toollog.view(tc.call_id)[0])
             if names:
@@ -5322,7 +5413,7 @@ class Session:
         lines.append("回答:")
         lines.append(render_cli(t.answer))
         if contains_reasoning and t.answer_reasoning:
-            lines.append(f"  💭(回答推理) {t.answer_reasoning}")
+            lines.append(f"  💭(回答推理) {self._rsn_expand('turn_rsn', t, 'answer_reasoning')}")
         return "\n".join(lines)
 
     def to_history(self, fold_count: int = 0, start_turn: int = 0, end_turn: int = None) -> list:
@@ -5643,7 +5734,11 @@ class Session:
             # —— 新格式：重放事件流重建 turns（未完成 turn 进 turns，不丢弃）——
             s.turns = _replay_events(base_events + _read_events(events_path))
             if toollog_path.exists():
-                s.toollog.load_from_jsonl(toollog_path)
+                # 惰性口径（2026-12-07 内存治理）：只预载近期轮引用的 call_id，
+                # 其余条目 get/view miss 时按主键查 db 进 LRU（见 toollog._lazy_fetch）。
+                s.toollog.load_from_jsonl(
+                    toollog_path,
+                    preload_ids=_recent_call_ids(s.turns, s.recent_window_turns))
             s.toollog.set_path(toollog_path)
             if llm_calls_path.exists():
                 s.llm_calls.load_from_jsonl(llm_calls_path)
@@ -5991,6 +6086,20 @@ def _read_events(path) -> list:
     except Exception:
         pass
     return events
+
+
+def _recent_call_ids(turns: list, n: int) -> list:
+    """最近 n 轮 steps 引用的 call_id 列表（toollog 惰性口径的预载集；n<=0 → 空列表=惰性零预载，
+    全部走 miss 查表）。同轮内重复 id 不去重（IN 查询天然幂等）。"""
+    if not n or n <= 0:
+        return []
+    ids = []
+    for t in turns[-n:]:
+        for st in (t.steps or []):
+            for tc in (st.tool_calls or []):
+                if tc.call_id:
+                    ids.append(tc.call_id)
+    return ids
 
 
 def _replay_events(events: list) -> list:

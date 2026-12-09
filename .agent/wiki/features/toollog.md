@@ -102,6 +102,31 @@ repo 级共享单文件解决的是**落盘**（一个 repo 一份 JSONL，见�
 - 其它 repo 的 sessions 根在 jsonl **首次超 5MB 的 load** 时自动后台迁移一次（设计预期，零人工）
 - 与上一节的边界：**内存态进程内共享不变**，本次只改**落盘主读路径**（jsonl → db），`call_id` 形态与 counter 分区照旧
 
+## toollog 惰性查表：近期预载 + LRU 热条目，get/view miss 主键查 db（2026-12-09，commit cb88d49，施工牌 p_47ca9aa8）
+
+入表（`9954695`）解决冷读 82x，但 `load_from_jsonl` 全量读表后 **29512 条/74.3M 字符整库驻留内存**（进程内共享一份，仍是 aa load 后 rss 的大头）。本步把 load 改成「**只预载近期轮引用的 call_id**」，深处条目按需查表。reasoning 侧同款改造见 [context-engine · 惰性后记](../architecture/context-engine.md)。
+
+**实现（src/toollog.py，commit cb88d49）**：
+
+| 件 | 说明 |
+|---|---|
+| `_store_fill_from_db(preload_ids)` | 只装载 preload_ids 命中的行；**counter 恢复走全表单列扫描**（序号连续性不受惰性影响） |
+| `_recent_call_ids`（src/session.py） | load 集成点：扫 events/steps 收集**近期轮**引用的 call_id 传入预载 |
+| `get / view` miss → `_lazy_fetch` | 主键查 db → 装入 **LRU（容量 1000，OrderedDict）**；hit/miss 都对调用方透明 |
+| `result_len_map` | **批量长度查询**——投影衰减摘要要几万条 result 长度，逐条 `get` 会触发 3 万次点查 + LRU 抖动，改单 SQL 批量 |
+| `to_list / search / __len__` | 合并 `_data` + LRU 两源计数/输出 |
+| `_flush_all` | 惰性兜底（LRU 装入的条目同样可落盘路径） |
+| `record` 双写 | **不变**（db + jsonl 照旧双写） |
+
+**实测（隔离 load aa，HEAD 对照）**：toollog 驻留 **29512 条/74.34M 字符 → 43 条/0.10M（-99.9%）**；整个惰性改造（含 reasoning）load 后 rss **454 → 206MB**。
+
+**可见范围降级（预期语义，非 bug）**：
+
+- 惰性口径下 `search()` / `to_list()` / `list_tool_logs` = **预载集 + LRU 热条目**——历史深处条目搜不到属预期（`search` 现无外部调用方，`list_tool_logs` 工具受影响最小）
+- webui `to_history` 的 reasoning 显示 tail 不展开（防前端轮询拉全文回内存）
+
+**验证**：新增 `test/test_lazy_memory.py` 35 项；`test_toollog_db` 42 / `test_toollog_shared` 回归全绿。引擎层改动，`/restart` 生效；已在 v0.35.23 tag 之后推送、尚未随版发布。
+
 ## call_id 三代形态
 
 | 代 | 形态 | 说明 |

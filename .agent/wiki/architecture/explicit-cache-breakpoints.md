@@ -7,6 +7,7 @@
 
 - `src/llm_client.py` L737-745：两种触发——① `llm.prompt_cache_mode == "explicit"`（OpenAI GPT-5.6+ 官方完整显式缓存）；② `llm.prompt_cache_breakpoints == True`（**只打标记**模式，basalt/Strata 等待支持 options 的 provider 铺路：标记当前被忽略，PR 落地后按语义边界识别，渐进增强零破坏）。**只发开关不打卡不生效**。
 - `src/session.py` `_apply_explicit_cache_breakpoints`（装配出口调用）：在选中消息的**内容块**上挂 `{"mode": "explicit"}` 的 `prompt_cache_breakpoint`（content 为 str 时先转成单 text 块数组；已是 list 则挂末块）；幂等跳过已标记消息；**最多 4 个断点**（= 官方上限，二轮从 3 个上调）。
+- **日志形态（合并，commit `c18a535`，随 v0.35.23 发布）**：原先每标记一条刷一行（一轮 4 条），改为**一条汇总**——`显式缓存断点：已标记 4 处 #0(system) #1(user) …`（idx+role 列表）；断点选点本身不变，纯可观测性收敛。
 
 ## 当前选点（2026-12-06 二轮定稿·4 断点 = 官方上限）
 

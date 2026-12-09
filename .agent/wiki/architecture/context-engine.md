@@ -410,7 +410,7 @@ if self._deepen_oldest_tier(fold_count):        # ② 再推老档进工具折�
 
 #### 随 v0.28.0 发布（2026-09-14）
 
-**发布（2026-09-14，随 [v0.28.0](../releases/v0.28.0.md)）**：本节三改 + 模拟器随 v0.28.0 上线 PyPI + Git（发布提交 `1f66a4e`，VERSION 0.27.2 → 0.28.0）。同版随包分发的相关项：`/api/callback` 回调 header 鉴权（此前修复仅本地生效，见 [scnet-async-pipeline](../features/scnet-async-pipeline.md)）。改的是 session.py（引擎层），`/restart` 即生效；已有长 session 下次顶窗时新阶梯自然接管。
+**发布（2026-09-14，随 [v0.28.0](../releases/v0.28.0.md)）**：本节三改 + 模拟器随 v0.28.0 上线 PyPI + Git（发布提交 `1f66a4e`，VERSION 0.27.2 → 0.28.0）。同版随包分发的相关项：`/api/callback` 回调 header 鉴权（此前修复仅本地生效）。改的是 session.py（引擎层），`/restart` 即生效；已有长 session 下次顶窗时新阶梯自然接管。
 
 #### 后记七：跳级修复——收益判定不阻断阶梯 + 按轮吃上限=超深段末端（2026-09-24，用户实锤，commit 0d1e7d3）
 
@@ -927,6 +927,43 @@ decide 强制重算 / _chat_msgs 顺序）。
 - 回填 miss 容忍是设计预期，不是故障
 - 引擎层改动，`/restart` 生效；相关文件 `src/session.py`、`tools/backfill_reasoning_db.py`、`test/test_reasoning_db.py`
 
+## 后记：reasoning/toollog 惰性查表——内存驻留瘦身，aa 实测 rss 454→206MB（2026-12-09，commit cb88d49，施工牌 p_47ca9aa8）
+
+入表两连（reasoning `2113295` / toollog `9954695`）解决了**冷读耗时**，但 load 后全量回填/预载又把整库读进**内存驻留**——aa 2608 轮会话 load 后 rss 454MB（reasoning 驻留 30.6M 字符 + toollog 29512 条/74.3M 字符）。本步把「load 即全量」改成「**近期轮全文、历史轮只存 tail 标记、按需查表展开**」。
+
+**reasoning 惰性化（src/session.py）**：
+
+- `_fill_reasoning_from_db` **分段回填**：最近 recent_window 轮填全文；更早轮只填 db 预计算的 `tail` + `_rsn_lazy` 标记
+- **旧档内联 reasoning 同口径收编**：按 backfill 同口径重算键查表，命中换 tail、miss 保留内联
+- `_hist_reasoning` 加 `obj` 参数——惰性对象**原样返回 tail**（五个投影落点全接线；与[历史轮瘦身](#历史轮-reasoning-瘦身condense_history_reasoning默认开2026-12-06用户裁定)的「非当前轮只留末句」裁定同口径）
+- `_rsn_expand`：recall 按需查表展开全文 + write_back——`recall_turn(contains_reasoning=True)` 模型侧展开后投影逐字节不变
+- `_shape_weight_tables` 的 `_rz` 估算惰性感知；result 长度改**批量查询**
+- 未动 llm_client.py（直接复用 `condense_to_last_sentence`）
+
+**toollog 惰性化（src/toollog.py）**：只预载近期轮引用的 call_id（`_recent_call_ids` 助手，load 集成）+ counter 全表单列扫描；`get/view` miss → 主键查 db → LRU 1000。细节见 [toollog · 惰性章](../features/toollog.md)。
+
+**实测（隔离 load aa 2608 轮，HEAD 副本=改前对照，同脚本同数据）**：
+
+| 指标 | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| rss | 454MB | **206MB** | **-248MB** |
+| load 耗时 | 2.02s | 1.64s | -19% |
+| reasoning 驻留 | 30.62M 字符 | 1.13M（惰性 step=20625/turn=1749） | -96% |
+| toollog 驻留 | 29512 条/74.34M 字符 | 43 条/0.10M | -99.9% |
+| 投影一致性 | — | 首/中/尾轮（近期全文/历史 tail） | 逐字节一致 ✅ |
+
+**验证**：新增 `test/test_lazy_memory.py` 35 项（分段回填/投影一致性/recall 展开/toollog 预载+miss 查表+LRU 逐出/无表降级/tail 空兜底/jsonl 模式不受影响/内联惰性化命中与 miss）；reasoning_db 25 + toollog_db 42 + condense 16 + 十余套回归全绿。（test_context_panic / test_agent_meta_persistence 两失败经 HEAD 副本对照实锤为既有失败，非本次引入。）
+
+**三个口径变化（预期降级，非 bug）**：
+
+1. **webui 历史气泡显示 tail**：`to_history/to_history_full` 不展开（防前端轮询拉全文回内存）；模型侧 recall 展开不受影响
+2. **施工投影缓冲（_constr_rebuild）**：重建覆盖历史轮时 reasoning 渲染 tail 而非全文——byte-stable 语义不变，重建内容与改造前不同
+3. **`list_tool_logs` / search 可见范围** = 预载集 + LRU 热条目（深处条目搜不到属预期）
+
+**遗留**：db miss 容忍是设计预期——aa 实测 step miss 212/20875、turn miss 19/1772（未被 backfill 覆盖的旧档），保留内联/留空，可重跑 `tools/backfill_reasoning_db.py` 补齐。引擎层改动，`/restart` 生效。
+
+**状态**：已推送 origin/main（cb88d49，2026-12-09），**在 v0.35.23 tag 之后**——尚未随版发布。相关文件：`src/session.py`、`src/toollog.py`、`test/test_lazy_memory.py`。
+
 ## 手动切模型 → 投影全量重刷：invalidate_projection（2026-09-30，用户提案，commit ce8ed57）
 
 **提案原话**：手动换模型时，「按照 event.jsonl 和该 provider 的 profile 条件把投影按照新规则整个重新刷一遍」。
@@ -1210,7 +1247,7 @@ est = 源模型实测存量 est_tokens + (chars_now − est_chars) / cpt
 
 #### 后记：_ASSEMBLY_SEGS 漏加 recent_file——DSL 声明段被静默丢弃（2026-09-10，commit 1c4aaa7）
 
-段式化新增 `recent_file` 段时，只补了**顶层判据**（`_DEFAULT_ASSEMBLY_PLAN` 默认装配序 / `_seg_msgs_recent_file` 构建函数 / 前端 SEG_TYPES 枚举 [agents-admin](agents-admin.md#seg_types-补-recent_file-段枚举段名不再走文本框兜底2026-09-07commit-67c7f57)），**`src/multiagent.py` 的合法段名校验集合 `_ASSEMBLY_SEGS` 漏加**——DSL 解析 `_asm_item_from_str` 把 `recent_file` 当未知段，打 `assembly 含未知段名 'recent_file'` 告警并返回 None **静默丢弃**（显式声明 assembly 的子 Agent 即使清单里写了该段也不投影，只见告警不见段）。与 v0.26.1 修的前端 SEG_TYPES 漏加**同构**（同一新段的两半白名单），v0.26.1 只补了前端那一半。
+段式化新增 `recent_file` 段时，只补了**顶层判据**（`_DEFAULT_ASSEMBLY_PLAN` 默认装配序 / `_seg_msgs_recent_file` 构建函数 / 前端 SEG_TYPES 枚举 [agents-admin](../features/agents-admin.md#seg_types-补-recent_file-段枚举段名不再走文本框兜底2026-09-07commit-67c7f57)），**`src/multiagent.py` 的合法段名校验集合 `_ASSEMBLY_SEGS` 漏加**——DSL 解析 `_asm_item_from_str` 把 `recent_file` 当未知段，打 `assembly 含未知段名 'recent_file'` 告警并返回 None **静默丢弃**（显式声明 assembly 的子 Agent 即使清单里写了该段也不投影，只见告警不见段）。与 v0.26.1 修的前端 SEG_TYPES 漏加**同构**（同一新段的两半白名单），v0.26.1 只补了前端那一半。
 
 **发现路径（桌面版端到端验证偶得）**：`logs/desktop.log` 里一行被掩盖的警告——assembly 解析发生在启动装配时，主 Agent 启动日志把这行残坑暴露出来。修复（commit 1c4aaa7）：`_ASSEMBLY_SEGS` 补 `"recent_file"` 一项；单测验证 dict/str 两路径解析全过、无告警。
 

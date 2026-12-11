@@ -207,6 +207,38 @@ web_main 的 `from server import …` 在 build_agent **之前**——server 先
 - ⚠️ **修复在实例侧即时生效**（chat.py 每次 spawn 现读磁盘）；但**常驻 hub 进程需重启**才能加载 hub 侧新代码（当时 hub pid 6812 仍跑旧版——`/api/instances` 返回字母序而非后记二的 last_active 倒序即为佐证）。
 - 诊断手法沉淀：疑似 import 解析问题 → 最小污染实验（复现 sys.path 条件直接验证 `module.__file__`），比读代码猜测快得多。
 
+## 后记四：实例 online 后标题变「(当前会话)」——hub_main 缺 --resume 会话恢复链（2026-12-11，用户实锤，commit 201fd54）
+
+用户报告：hub 页面里实例 `E--Programs-comfy` 一从 offline 变 online，会话标题就从真实名字退化成 `(当前会话)`。
+
+### 根因链
+
+`(当前会话)` 出自 `src/server.py` `_history_event` 的兜底 `s.name or "(当前会话)"`（L2965）。完整链条：
+
+1. **离线时**：hub 的离线 reader 直接读磁盘最近 session 渲染历史 → 标题是真实会话名 ✓；
+2. **实例 online 后**：页面改向实例拉 `current_history` → 实例回的是**自己内存里的 session**；
+3. `hub_main`（src/chat.py）缺 web_main 的 `--resume` 双件套（`_apply_resume_arg` + `_recover_restart_env` 都没调）→ hub 拉起的实例开的是**无名新 session** → `s.name` 为空 → 标题劣化。
+
+即：不是 hub 转发问题，是实例侧根本没恢复会话——离线时看到的有名会话，上线后被实例的无名新 session 顶掉。
+
+### 修复（commit 201fd54，已推送，+9 行）
+
+对齐 web_main 位序补双件套（src/chat.py hub_main）：
+
+- `build_agent` 前：`_apply_resume_arg(["--resume"], WORKSPACE)`——挑本 repo 最近活跃 session（mtime 最新且 events 非空）转 `AGT_RESTART_SESSION` env；
+- `worker.start()` 后：`_recover_restart_env(...)` 消费——dispatch `/resume` 真恢复会话（该函数注释本就是为治同款 "(当前对话)" 标题症状设计的）；
+- 桥未连时恢复广播被 sink 丢弃（holder q=None）无碍：页面连上 hub 后经 `current_history` rpc 拉到的已是恢复后的有名 session；
+- 无活跃 session 时静默新开（与 web `--resume` 行为一致）。
+
+### 生效方式
+
+- **实例侧即时**：chat.py 每次 spawn 现读磁盘——hub 管理页对该实例 stop → start 即生效，不用重启 hub；
+- **hub 进程仍需重启**才加载 hub 侧新代码（instance_hub.py 的后记二/三修复同理压在常驻进程里）。
+
+### 教训
+
+hub_main 作为 web_main 的「无端口精简版」，凡是 web_main 有的启动期链路（import 顺序见后记三、会话恢复见本条）都要逐一对账——精简时漏掉的每一步都会在运行时以不同症状冒出来。
+
 ## 相关页面
 
 - architecture/multi-instance.md（remote_* 跨机组网——hub 只管本机子进程，跨机仍走 remote）

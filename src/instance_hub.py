@@ -282,6 +282,18 @@ def _list_sessions_sync(workspace: Path) -> list:
     return list_sessions(workspace=workspace)
 
 
+def _models_view_sync() -> list:
+    """全局模型清单（hub 进程直读 ~/.agt/models.json——models 是 AGT_HOME 全局配置，
+    不随 repo 变）：实例离线时页面模型下拉框也能填充（用户实锤 2026-12-11：
+    hub 形态离线浏览时 #modelSel 恒空）。"""
+    try:
+        import config
+        return [{"name": n, "desc": m.get("desc", ""), "base_url": m.get("base_url", "")}
+                for n, m in (getattr(config, "MODELS", {}) or {}).items()]
+    except Exception:
+        return []
+
+
 # ============================== Hub 主体 ==============================
 
 class InstanceHub:
@@ -415,7 +427,9 @@ class InstanceHub:
         return d
 
     def list_status(self) -> list:
-        return [self.status(r) for r in sorted(self.repos)]
+        # 最近活跃倒序（用户裁定 2026-12-11）——从未活跃的排最后，同级按 repo 名稳定
+        return sorted((self.status(r) for r in self.repos),
+                      key=lambda d: (-(d.get("last_active") or 0.0), d.get("repo", "")))
 
     # ---------- 子进程生命周期 ----------
 
@@ -691,12 +705,16 @@ class InstanceHub:
             if online and h.hello:
                 await _safe_send(c.ws, {"type": "system",
                                         "text": f"已连接（hub 桥模式）。模型={h.hello.get('model', '?')}。",
-                                        "models": h.hello.get("models") or [],
+                                        "models": h.hello.get("models") or await asyncio.to_thread(_models_view_sync),
                                         "preset": [], "current_model": h.hello.get("model", ""),
                                         "first_run": bool(h.hello.get("first_run")),
                                         "hub": True})
             else:
+                # 离线也带模型清单（用户实锤 2026-12-11：离线浏览时 #modelSel 恒空）——
+                # models 是 AGT_HOME 全局配置，hub 进程可直读，不依赖实例在线
                 await _safe_send(c.ws, {"type": "system", "hub": True,
+                                        "models": await asyncio.to_thread(_models_view_sync),
+                                        "preset": [], "current_model": "",
                                         "text": "hub 形态：实例未运行——可直接浏览离线历史，发消息将自动唤醒实例（冷启约 10-60s）。"})
             try:
                 names = await asyncio.to_thread(_list_sessions_sync, info.workspace) \

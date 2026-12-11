@@ -59,7 +59,7 @@ def main():
         L._REASONING_TRUNCATE_CHARS = orig
 
         print("== 5. 无句末标点长文本 ==")
-        noend = "啊" * 25000
+        noend = "啊" * 45000
         out2 = L._condense_reasoning(noend)
         check("退化为末尾窗口且不抛异常", len(out2) == L._REASONING_KEEP_TAIL_CHARS and "前段思考" not in out2, str(len(out2)))
 

@@ -2112,13 +2112,20 @@ class Agent:
             norm = _norm_dsml(raw)
         except Exception:
             norm = raw
-        # 候选工具名：单/双引号都认（泄漏形态里引号也不统一）
+        # 候选工具名：单/双引号都认（泄漏形态里引号也不统一）+ Qwen 带 nonce XML 的裸工具名
         names = set(re.findall(r"invoke\s+name=[\"']([^\"']+)[\"']", norm))
+        try:   # Qwen XML: <tool_calls:N><tool_call:N>工具名<arg_key:N>...
+            from llm_client import _QWEN_XML_NONCE as _NONCE
+            names |= set(re.findall(r"<tool_call:" + _NONCE + r">\s*([A-Za-z_][\w.]*)", norm))
+        except Exception:
+            pass
         cand = [avail[n] for n in names if n in avail]
         if not cand:   # 抽不到工具名（原文被截断/形态未知）→ 全量给，封顶防爆上下文
             cand = list(avail.values())[:25]
-        _sys = ("你是工具调用格式转换器。上一次模型把工具调用写成了 DSML 文本标记"
-                '（形如 <｜｜DSML｜｜invoke name="工具名">…参数…），系统无法执行。'
+        _sys = ("你是工具调用格式转换器。上一次模型把工具调用写成了文本标记泄漏进正文"
+                '（DSML 形如 <｜｜DSML｜｜invoke name="工具名">…，或 Qwen XML 形如 '
+                "<tool_calls:nonce><tool_call:nonce>工具名<arg_key:nonce>参数名</arg_key:nonce>"
+                "<arg_value:nonce>值</arg_value:nonce></tool_call:nonce></tool_calls:nonce>），系统无法执行。"
                 "请把它改写成标准 JSON。只输出一个 JSON 对象，不要任何解释、不要代码围栏：\n"
                 '{"tool_calls":[{"name":"工具名","arguments":{参数对象}}]}\n'
                 "规则：① 工具名必须取自「可用工具」；② 参数按 schema 的类型给原生类型"
@@ -3370,14 +3377,15 @@ class Agent:
                                             "text": "⚠️ 工具调用格式泄漏(DSML)，短调用未修正成功，已提示模型改用标准 function calling 重试"})
                                 resp = self.llm.chat(msgs + [{
                                     "role": "system",
-                                    "content": "你上一轮的工具调用以文本(DSML 标记)泄漏进了回复正文，系统没能解析执行。"
+                                    "content": "你上一轮的工具调用以文本标记泄漏进了回复正文，系统没能解析执行。"
                                               "请重新发起这些工具调用，务必使用标准的 function calling（tool_calls 字段），"
-                                              "不要在回复正文里输出任何 <｜｜DSML｜｜> 标记。"
+                                              "不要在回复正文里输出任何 <｜｜DSML｜｜> 标记，"
+                                              "也不要输出 <tool_calls:nonce> 这类带 nonce 的 XML 标签。"
                                 }], tools=tool_schemas, scene=f"react·{self.agent_id}")
                                 if not resp.tool_calls and getattr(resp, "dsml_raw", ""):
-                                    try:   # 重试仍泄漏：至少别把 DSML 文本当最终答案
-                                        from llm_client import _parse_dsml_calls as _pdsml
-                                        _pp = _pdsml(resp.dsml_raw)
+                                    try:   # 重试仍泄漏：至少别把泄漏文本当最终答案
+                                        from llm_client import _parse_dsml_calls as _pdsml, _parse_qwen_xml_calls as _pxml
+                                        _pp = _pdsml(resp.dsml_raw) or _pxml(resp.dsml_raw)
                                         resp.content = _pp[0] if _pp else ""
                                         resp.dsml_raw = ""
                                     except Exception:

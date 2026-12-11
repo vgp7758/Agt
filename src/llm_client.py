@@ -113,7 +113,7 @@ _MAX_TOKENS_CAP = 16384
 # 截断在 _postprocess_response（所有响应的统一出口）做，早于 Agent 存 Step / answer_reasoning，
 # 因此 events.jsonl、history 投影、recall、向量索引全部自动受益；_record_call 在其之前记录
 # 原始长度，诊断信息不丢。策略：超阈值只保留最后一句，前面直接丢弃。
-_REASONING_TRUNCATE_CHARS = 20000   # 超过此字符数触发；0 = 关闭截断
+_REASONING_TRUNCATE_CHARS = 40000   # 超过此字符数触发；0 = 关闭截断
 _REASONING_KEEP_TAIL_CHARS = 600    # 兜底：末句超过此长度时只取末尾这么多余留
 
 
@@ -142,9 +142,10 @@ def _norm_dsml(text: str) -> str:
 
 
 def looks_like_dsml_toolcall(text: str) -> bool:
-    """文本是否含【泄漏形态】的 DSML 工具调用（标记与 invoke/头邻接，见 _DSML_LEAK_RE）。
-    用于 Agent 侧泄漏保险丝的判定——比旧版裸 "DSML"+"invoke" 子串判定精确得多。"""
-    return bool(_DSML_LEAK_RE.search(_norm_dsml(text or "")))
+    """文本是否含【泄漏形态】的工具调用：DSML（标记+invoke 邻接）或 Qwen 带 nonce XML。
+    用于 Agent 侧泄漏保险丝的判定——比旧版裸 "DSML"+"invoke" 子串判定精确得多。
+    Qwen3/Qwen4 经 basalt 在长对话后偶发吐 XML 形态（2026-12-06），一并覆盖。"""
+    return bool(_DSML_LEAK_RE.search(_norm_dsml(text or ""))) or looks_like_qwen_xml_toolcall(text)
 
 
 _INVOKE_RE = re.compile(
@@ -204,6 +205,69 @@ def _parse_dsml_calls(content: str) -> Optional[tuple[str, list[dict]]]:
     return cleaned, calls
 
 
+# Qwen3/Qwen4 经 basalt(其 chat template 为 Hermes/XML 风格)在长对话+截断重试后偶发
+# 不走标准 tool_calls 字段，而是把调用写成带 nonce 的 XML 塞进 content：
+#   <tool_calls:8hex><tool_call:8hex>工具名<arg_key:8hex>参数名</arg_key:8hex><arg_value:8hex>值</arg_value:8hex>...</tool_call:8hex></tool_calls:8hex>
+# nonce 每次不同（实测 6124c78e），标签头/尾必须成对同 nonce；参数值为纯文本（非 JSON）。
+# 2026-12-06 实测 session E--Programs-comfy/c 的 t1997 s8：外层 reasoning 顶满 65536 被截断，
+# 框架降 max_tokens 重试后模型吐了这种 XML，DSML 兜底不认 → 整段当最终 answer 泄漏。
+_QWEN_XML_NONCE = r"[0-9a-fA-F]{6,12}"
+_QWEN_XML_LEAK_RE = re.compile(
+    r"<tool_calls:" + _QWEN_XML_NONCE + r">\s*<tool_call:" + _QWEN_XML_NONCE + r">"
+)
+_QWEN_XML_CALL_RE = re.compile(
+    r"<tool_call:(?P<n>" + _QWEN_XML_NONCE + r")>(?P<body>.*?)</tool_call:(?P=n)>",
+    re.DOTALL,
+)
+_QWEN_XML_ARG_RE = re.compile(
+    r"<arg_key:(?P<n>" + _QWEN_XML_NONCE + r")>(?P<key>.*?)</arg_key:(?P=n)>"
+    r"\s*<arg_value:(?P<n2>" + _QWEN_XML_NONCE + r")>(?P<val>.*?)</arg_value:(?P=n2)>",
+    re.DOTALL,
+)
+_QWEN_XML_HEAD_RE = re.compile(r"<tool_calls:" + _QWEN_XML_NONCE + r">")
+
+
+def looks_like_qwen_xml_toolcall(text: str) -> bool:
+    """文本是否含【泄漏形态】的 Qwen XML 工具调用（容器+调用头相邻）。"""
+    return bool(_QWEN_XML_LEAK_RE.search(text or ""))
+
+
+def _parse_qwen_xml_calls(content: str) -> Optional[tuple[str, list[dict]]]:
+    """解析 Qwen 系带 nonce 的 XML 工具调用文本，还原成 (剥除后的 content, [tool_calls])。
+    无 XML 标记返回 None；有标记但解析不出任何调用 → (cleaned, [])（同 DSML 契约，
+    调用方挂 dsml_raw 交短调用修正）。参数值：数字/布尔/JSON 尝试原生化，否则纯文本。"""
+    if not content or not _QWEN_XML_LEAK_RE.search(content):
+        return None
+    calls = []
+    for cm in _QWEN_XML_CALL_RE.finditer(content):
+        body = cm.group("body")
+        # 工具名 = <tool_call:N> 与第一个 <arg_key:N> 之间的裸文本
+        mkey = re.search(r"<arg_key:" + re.escape(cm.group("n")) + r">", body)
+        name = (body[:mkey.start()] if mkey else body).strip()
+        args = {}
+        for am in _QWEN_XML_ARG_RE.finditer(body):
+            key = am.group("key").strip()
+            val = am.group("val")
+            # arg_value 内容是纯文本：先试 JSON（数字/bool/对象），失败按字符串
+            try:
+                args[key] = json.loads(val)
+            except Exception:
+                args[key] = val
+        if name:
+            calls.append({"id": f"qwenxml_{len(calls)}", "name": name, "arguments": args})
+
+    # 剥除：有 <tool_calls:N> 容器则整块切掉（保留前面真实思考）；否则逐块移除
+    head = _QWEN_XML_HEAD_RE.search(content)
+    if head:
+        tail_re = re.compile(r"</tool_calls:" + re.escape(head.group(0).split(":", 1)[1][:-1]) + r">")
+        end = tail_re.search(content, head.end())
+        cleaned = content[:head.start()] + (content[end.end():] if end else "")
+    else:
+        cleaned = _QWEN_XML_CALL_RE.sub("", content)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, calls
+
+
 def _condense_reasoning(text: str) -> str:
     """超长思考瘦身：超过 _REASONING_TRUNCATE_CHARS 字，只保留最后一句，前面直接丢弃。
 
@@ -223,7 +287,7 @@ def _condense_reasoning(text: str) -> str:
     # 只在末尾窗口内找句子边界：窗口内 ≥2 个句末标点 → 取倒数第二个之后到末尾（即最后一句）；
     # 少于 2 个（末句超长 / 无标点）→ 退化为窗口末尾全文。窗口本身已限制长度，无需再截断。
     # 窗口不超过阈值本身（阈值可配置到小于 KEEP_TAIL_CHARS，此时不能用更长的窗口兜底，
-    # 否则"超 1 字触发截断"反而原样返回）。正常配置 20000 > 600 时等价于 KEEP_TAIL_CHARS。
+    # 否则"超 1 字触发截断"反而原样返回）。正常配置 40000 > 600 时等价于 KEEP_TAIL_CHARS。
     _win = min(_REASONING_KEEP_TAIL_CHARS, _REASONING_TRUNCATE_CHARS)
     window = text[-_win:]
     ends = [m.end() for m in re.finditer(r"[。！？.!?]", window)]
@@ -266,6 +330,8 @@ def _postprocess_response(resp: "LLMResponse") -> "LLMResponse":
        多步 CoT 连贯），不再被工具调用分支丢弃或误当中间答案。"""
     if not resp.tool_calls:
         parsed = _parse_dsml_calls(resp.content or "")
+        if parsed is None:
+            parsed = _parse_qwen_xml_calls(resp.content or "")   # Qwen 系带 nonce XML（basalt）
         if parsed is not None:
             cleaned, calls = parsed
             if calls:
@@ -273,7 +339,8 @@ def _postprocess_response(resp: "LLMResponse") -> "LLMResponse":
                 resp.tool_calls = calls
             else:
                 resp.dsml_raw = resp.content or ""
-        elif _DSML_LOOSE_RE.search(resp.reasoning or ""):
+        elif (_DSML_LOOSE_RE.search(resp.reasoning or "")
+              or looks_like_qwen_xml_toolcall(resp.reasoning or "")):
             # 个别 provider 把工具调用标记写进 reasoning_content：也算泄漏，原文带给上层修正
             resp.dsml_raw = resp.reasoning or ""
     if resp.tool_calls and (resp.content or "").strip():

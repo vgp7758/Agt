@@ -315,6 +315,7 @@ class InstanceHub:
         self._rid_seq = 0
         self._exit_watchers: dict[str, asyncio.Task] = {}
         self._started = time.time()
+        self._disk_la_cache: dict[str, tuple] = {}   # repo → (计算时刻, 磁盘活跃 mtime)
 
     # ---------- 注册表 ----------
 
@@ -414,6 +415,39 @@ class InstanceHub:
         except Exception:
             return 0.0
 
+    _DISK_LA_TTL = 30.0   # 秒——磁盘活跃兜底的缓存窗口
+
+    def _disk_last_active(self, repo: str) -> float:
+        """repo 的 sessions/ 目录最新写入时刻（磁盘活跃兜底，用户反馈 2026-12-11：
+        从未被 hub 启动过的 repo state 恒空，卡片「最近活跃」永远"—"——活跃与否
+        磁盘上有真信号：session 存档的 events.jsonl/meta.json/toollog.jsonl/旧扁平
+        .json 的 mtime）。TTL 30s 缓存——管理页每 3s 轮询 /api/instances，不能每次
+        都 stat 几百个文件。"""
+        now = time.time()
+        c = self._disk_la_cache.get(repo)
+        if c is not None and now - c[0] < self._DISK_LA_TTL:
+            return c[1]
+        val = 0.0
+        try:
+            info = self.repos.get(repo)
+            sdir = (info.dir if info is not None else self.root / repo) / "sessions"
+            if sdir.is_dir():
+                for p in sdir.iterdir():
+                    try:
+                        if p.is_dir():
+                            for f in ("events.jsonl", "meta.json"):
+                                fp = p / f
+                                if fp.exists():
+                                    val = max(val, fp.stat().st_mtime)
+                        elif p.suffix in (".json", ".jsonl"):
+                            val = max(val, p.stat().st_mtime)
+                    except OSError:
+                        continue
+        except Exception:
+            val = 0.0
+        self._disk_la_cache[repo] = (now, val)
+        return val
+
     def status(self, repo: str) -> dict:
         info = self.repos.get(repo)
         h = self.instances.get(repo)
@@ -436,6 +470,9 @@ class InstanceHub:
             if h.hello:
                 d["model"] = h.hello.get("model", "")
                 d["version"] = h.hello.get("version", "")
+        # 磁盘活跃兜底：取 handle 时间戳与 sessions/ 最新写入的真值者——从未被 hub
+        # 管理过的 repo（无 handle）也有真实「最近活跃」，倒序排序随之有意义
+        d["last_active"] = max(d["last_active"] or 0.0, self._disk_last_active(repo))
         return d
 
     def list_status(self) -> list:

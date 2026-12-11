@@ -107,6 +107,9 @@
 const $ = s => document.querySelector(s);
 let INST = [];
 let SEL = localStorage.getItem('hub_sel') || '';   // 当前选中 repo（发送目标 + 预览对象）
+let SEEN = (()=>{ try{ return JSON.parse(localStorage.getItem('hub_seen')||'{}'); }catch(e){ return {}; } })();
+// {repo: 上次选中时的 turns}——卡片 +N 徽标 = 当前 turns - seen（用户提案 2026-12-12：
+// 状态点与 offline 文字表达重复，改为增量数字——N 轮新 answer 没看，切换即清零并预览到新回答）
 
 function fmtTs(t){ if(!t) return '—'; try{ return new Date(t*1000).toLocaleString('zh-CN',{hour12:false}); }catch(e){ return '—'; } }
 function fmtAgo(t){ if(!t) return '—'; const s=Math.max(0,Date.now()/1000-t);
@@ -138,15 +141,22 @@ function renderSide(){
     const online = it.online, alive = it.alive;
     const dotCls = online ? 'on' : (alive ? 'warn' : '');
     const stTxt = online ? 'online' : (alive ? 'offlin…' : 'offline');
-    const modeTag = it.mode==='manual' ? '（手工 HTTP 登记）' : (it.mode==='subprocess' ? '（hub 子进程）' : '');
+    const solo = it.mode==='manual';               // 独立实例（用户提案 2026-12-12）：hub 只发现不管理
+    // +N 徽标：距上次选中新增的 answer 轮数（首次见到该 repo 不标——视为已看过）
+    const cur = it.turns || 0;
+    const seen = SEEN[it.repo];
+    const unseen = (seen == null) ? 0 : Math.max(0, cur - seen);
+    const badge = unseen > 0 ? ' <span style="background:#f5a623;color:#0f1420;border-radius:10px;padding:0 8px;font-size:12px;font-weight:700">answer +'+unseen+'</span>' : '';
+    const busyTag = (solo && it.busy && online) ? ' · 忙' : '';
+    const modeTag = solo ? ('（独立实例 :'+(it.port||'—')+'）') : (it.mode==='subprocess' ? '（hub 子进程）' : '');
     el.innerHTML = `
-      <h2><span class="dot ${dotCls}"></span> ${esc(it.repo)}${online?'':' <span style="color:var(--dim);font-size:12px">'+stTxt+'</span>'}</h2>
+      <h2><span class="dot ${dotCls}"></span> ${esc(it.repo)}${badge}${online?'':' <span style="color:var(--dim);font-size:12px">'+stTxt+'</span>'}</h2>
       <div class="ws">${esc(it.workspace||'⚠️ workspace 不可解析')}</div>
-      <div class="kv">pid ${it.pid||'—'} · 内存 ${it.mem_mb||0}MB · 模型 ${it.model||'—'} · v${it.version||'—'}${modeTag}</div>
+      <div class="kv">pid ${it.pid||'—'} · 内存 ${it.mem_mb||0}MB · 模型 ${esc(it.model||'—')}${busyTag} · v${it.version||'—'}${modeTag}</div>
       <div class="kv">启动 ${fmtTs(it.started_at)} · 最近活跃 ${fmtAgo(it.last_active)}</div>
       <div class="btns">
-        <button data-act="start" ${online?'disabled':''}>▶ 启动</button>
-        <button data-act="stop" ${(!it.managed||(!alive&&!online))?'disabled':''} class="danger">⏹ 停止</button>
+        <button data-act="start" ${(online||solo)?'disabled':''} ${solo?'title="独立实例不归 hub 启停——它已在运行"':''}>▶ 启动</button>
+        <button data-act="stop" ${(solo||!it.managed||(!alive&&!online))?'disabled':''} ${solo?'title="独立实例不归 hub 管理——请在其页面或进程处停止"':''} class="danger">⏹ 停止</button>
       </div>
       <div class="msg" data-msg></div>`;
     el.onclick = ()=> selectRepo(it.repo);
@@ -172,11 +182,16 @@ function renderSide(){
 function selectRepo(repo, opts={}){
   if(SEL !== repo){
     SEL = repo; localStorage.setItem('hub_sel', repo);
+    const it = inst(repo);
+    if(it){ SEEN[repo] = it.turns || 0; localStorage.setItem('hub_seen', JSON.stringify(SEEN)); }
     renderSide(); syncTarget();
   }
   $('#btnSessions').disabled = false;
   $('#pvOpen').style.display = '';
-  $('#pvOpen').href = '/' + encodeURIComponent(repo) + '/';
+  // 独立实例在线 → 直连它自己的服务（它没有桥，hub 代服务页面会显示离线）
+  const it = inst(repo);
+  $('#pvOpen').href = (it && it.mode==='manual' && it.online && it.port)
+    ? `${location.protocol}//${location.hostname}:${it.port}/` : '/' + encodeURIComponent(repo) + '/';
   loadPreview(repo);
   if(!opts.silent) refresh();
 }

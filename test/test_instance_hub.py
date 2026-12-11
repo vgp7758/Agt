@@ -727,3 +727,119 @@ def test_hub_repo_create(env, tmp_path):
         raise AssertionError("非 JSON body 未 400")
     except urllib.error.HTTPError as e:
         assert e.code == 400
+
+def test_discovery_manual_instance(env, tmp_path, monkeypatch):
+    """独立实例自动发现（用户提案 2026-12-12：单独启动的活实例也要在 hub 卡片
+    显示在线）：agt-web 启动写 discovery/<repo>.json → hub scan 收编 manual 句柄
+    → /api/status 探活出在线/模型/轮数 → 发消息转发 /api/callback →
+    /<repo>/ 302 直跳它自己的端口。死 pid 残留文件被清理。"""
+    import http.server
+    import http.server as _hs
+    import urllib.request
+    import urllib.error
+    hub, srv = env["hub"], env["srv"]
+    repo, dead = env["key1"], env["key2"]
+
+    # 隔离 AGT_HOME（discovery_dir + settings.json callback_token 都在它下面）
+    home = tmp_path / "agthome"
+    (home / "hub" / "discovery").mkdir(parents=True)
+    (home / "settings.json").write_text(json.dumps({"callback_token": "tok-test"}),
+                                          encoding="utf-8")
+    monkeypatch.setenv("AGT_HOME", str(home))
+
+    # mini「独立实例」HTTP 服务：/api/status + /api/callback（校 token）
+    got = {"token": None, "text": None}
+
+    class H(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            if self.path == "/api/status":
+                out = {"ready": True, "busy": False, "session_turns": 7,
+                       "model": "solo-model", "session_name": "solo"}
+                code = 200
+            elif self.path == "/api/callback":
+                got["token"] = self.headers.get("X-Cb-Token")
+                got["text"] = body.get("text")
+                if got["token"] != "tok-test":
+                    out, code = {"error": "unauthorized"}, 401
+                else:
+                    out, code = {"status": "queued"}, 200
+            else:
+                out, code = {"detail": "Not Found"}, 404
+            raw = json.dumps(out).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        dd = ih.discovery_dir()
+        assert dd == home / "hub" / "discovery", "discovery_dir 未跟随 AGT_HOME"
+        (dd / f"{repo}.json").write_text(json.dumps(
+            {"repo": repo, "workspace": str(env["ws1"]), "pid": os.getpid(),
+             "port": port, "started_at": time.time()}), encoding="utf-8")
+        dead_file = dd / f"{dead}.json"
+        dead_file.write_text(json.dumps(
+            {"repo": dead, "pid": 99999999, "port": 1}), encoding="utf-8")   # 不存在的 pid
+
+        # ① scan 收编：活的建 manual 句柄；死 pid 文件被清
+        hub.scan()
+        h = hub.instances.get(repo)
+        assert h is not None and h.mode == "manual" and h.port == port, "独立实例未被收编"
+        assert h.pid == os.getpid()
+        assert dead not in hub.instances, "死 pid 条目不应登记"
+        assert not dead_file.exists(), "死 pid 的发现文件未清理"
+        # 再 scan 幂等（同一条登记不重建、不清时间戳）
+        h.last_active = 123.0
+        hub.scan()
+        assert hub.instances.get(repo) is h, "重复 scan 不应重建句柄"
+
+        # ② 探活 → 在线/模型/轮数
+        srv.submit(hub.probe_manuals(), timeout=30)
+        st = hub.status(repo)
+        assert st["online"] is True, f"独立实例探活后应在线：{st}"
+        assert st["mode"] == "manual" and st["port"] == port
+        assert st["model"] == "solo-model" and st["turns"] == 7 and st["busy"] is False
+
+        # ③ 发消息 → 转发 /api/callback（带 token），不拉子进程
+        r = srv.submit(hub.send_message(repo, "来自 hub 的消息"), timeout=30)
+        assert r["ok"] is True and "独立实例" in r["msg"] and r["woken"] is False, r
+        assert got["token"] == "tok-test" and got["text"] == "来自 hub 的消息"
+        assert hub.instances.get(repo).mode == "manual", "不应被替换成子进程句柄"
+
+        # ④ /<repo>/ → 302 直跳独立实例端口（同 host 换端口）
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        opener = urllib.request.build_opener(NoRedirect)
+        try:
+            opener.open(f"http://127.0.0.1:{srv.port}/{repo}/", timeout=10)
+            raise AssertionError("未重定向")
+        except urllib.error.HTTPError as e:
+            assert e.code in (301, 302, 307, 308)
+            assert e.headers["Location"] == f"http://127.0.0.1:{port}/", e.headers["Location"]
+        # ?hub=1 显式留在 hub 代服务（不重定向）
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.port}/{repo}/?hub=1", timeout=10) as rr:
+            assert rr.status == 200 and b"__AGT_HUB__" in rr.read()
+
+        # ⑤ 实例退出（服务停 + pid 变更不可达）→ 探活转离线；发消息报不可达而非拉子进程
+        httpd.shutdown()
+        httpd.server_close()
+        hub._probe_cache.pop(repo, None)
+        r2 = srv.submit(hub.send_message(repo, "没人了"), timeout=30)
+        assert r2["ok"] is False and "不可达" in r2["msg"], r2
+        assert hub.instances.get(repo).mode == "manual"
+    finally:
+        try:
+            httpd.server_close()
+        except Exception:
+            pass

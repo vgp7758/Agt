@@ -934,6 +934,25 @@ def web_main(port=None):
     if not ok:
         print(f"❌ {msg}")
         return
+    # 独立实例发现（用户提案 2026-12-12：单独启动的活实例也要在 hub 卡片列表显示在线）：
+    # 写 <AGT_HOME>/hub/discovery/<repo>.json，hub scan 收编 manual 句柄（/api/status 探活
+    # 出在线/模型/轮数）；退出时删（/restart = 旧进程退→新进程写，天然自洽；被硬杀的
+    # 残留由 hub 的 pid 探活清理）。hub 不在跑也无害——只是一个几十字节的文件。
+    try:
+        import atexit
+        import json as _djson
+        from instance_hub import agt_home as _dhome, encode_workspace as _denc
+        _drepo = _denc(WORKSPACE)
+        _ddir = _dhome() / "hub" / "discovery"
+        _ddir.mkdir(parents=True, exist_ok=True)
+        _dfile = _ddir / (_drepo + ".json")
+        _dfile.write_text(_djson.dumps({"repo": _drepo, "workspace": str(WORKSPACE),
+                                        "pid": os.getpid(), "port": port,
+                                        "started_at": time.time()}, ensure_ascii=False),
+                          encoding="utf-8")
+        atexit.register(lambda: _dfile.unlink(missing_ok=True))
+    except Exception as _de:
+        print(f"[discovery] ⚠️ 独立实例发现文件写入失败（不影响运行）：{type(_de).__name__}: {_de}")
     print(f"✅ {msg}")
     print(f"  本机:   http://127.0.0.1:{port}/")
     print(f"  局域网: {', '.join(lan_urls(port))}")
@@ -1133,6 +1152,8 @@ def hub_main(hub_url: str):
                                        "workspace": str(Path(WORKSPACE).resolve()),
                                        "pid": os.getpid(), "version": _ver,
                                        "model": agent.model_name or "",
+                                       # turns 双重 getattr：mock/极简 agent 可能没有 session 属性
+                                       "turns": len(getattr(getattr(agent, "session", None), "turns", None) or []),
                                        "models": models_view, "first_run": first_run})
                         print(f"[hub-mode] ✅ 已连接 hub 并注册：{hub_url}（repo {repo}）")
 

@@ -571,15 +571,42 @@ let firstConnect = true;
 // 表现为"后端还在跑、前端不刷新"。改为 opt-out：除非显式存 'false'）
 let autoReconnect = localStorage.getItem('autoReconnect') !== 'false';
 let reconnectTimer = null;
-// ===== WS 保活看门狗（2026-12-11 半开连接根治）=====
-// 机制：前端每 15s 发应用层心跳 {"action":"ping"}（服务端/hub 回 {"type":"pong"}——
-// 发送通路+接收通路双向验活）；onmessage 任何帧都摸头 _wsLastMsg。45s 无任何服务端
-// 帧 → 判定半开（close 帧走不到浏览器、onclose 永不触发的死区）→ 主动废弃旧连接
-// 立即重连。后台页（document.hidden）暂停判定与心跳（浏览器节流会假阳性），回前台
-// 立即补发一次心跳校验。直连形态服务端另有 30s 应用层 _ping 兜底摸头。
+// ===== WS 保活看门狗（2026-12-11 半开连接根治；2026-12-12 事件链对账加固）=====
+// 三层：
+// ① 应用层心跳：每 15s 发 {"action":"ping"}（服务端/hub 回 pong）——收发双通路验活；
+//    45s 无任何帧 → 半开死区 → 立即换连接。send 抛异常（TCP 栈报死）也立即重连。
+// ② 事件帧活性：pong/_ping 之外的帧才摸 _wsLastEvent——「心跳活着但事件链死」
+//    （hub↔实例桥/sink 黑洞）不触发①，需第③层。
+// ③ busy 对账（90s 无事件帧）：HTTP POST /api/status（hub 形态经桥转发）——
+//    HTTP busy=true 而 90s 无事件帧 = agent 在跑但事件到不了页面 → 强制重连；
+//    HTTP busy=false 而页面 busy=true = stuck busy → 强制重连（onopen 对账复位）。
+//    HTTP 失败/离线 → 不动（离线显示离线态是正确的）。
+// 后台页暂停判定与心跳（浏览器节流假阳性），回前台立即补查。直连形态服务端另有
+// 30s 应用层 _ping 兜底摸头。
 let _wsLastMsg = 0;
+let _wsLastEvent = 0;
 let _wsLastPing = 0;
 let _wsWatch = null;
+let _wsReconciling = false;
+
+async function _wsReconcile(){
+  // busy 对账（事件链死区探测）；30s 节流由调用方保证
+  if(_wsReconciling) return;
+  _wsReconciling = true;
+  try{
+    const r = await fetch('/api/status', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    if(!r.ok) return;                       // 离线/501：显示离线态即可，不动作
+    const d = await r.json();
+    const httpBusy = !!d.busy;
+    if(httpBusy || busy){
+      // agent 在跑但页面收不到事件 / 或页面 stuck busy——事件链断，换连接
+      try{ ws.onclose = null; ws.close(); }catch(e){}
+      if(!httpBusy && busy){ setBusy(false); curTurn = null; }
+      connectWS();
+    }
+  }catch(e){ /* HTTP 都不可达：网络问题，心跳路径自理 */ }
+  finally{ _wsReconciling = false; }
+}
 
 function _wsWatchdog(){
   if(_wsWatch) clearInterval(_wsWatch);
@@ -587,19 +614,29 @@ function _wsWatchdog(){
     if(!ws || ws.readyState !== 1){ return; }   // 非当前连接/已断：重连路径自理
     if(document.hidden){ return; }              // 后台页：不心跳不判定，回前台补查
     const now = Date.now();
-    if(now - _wsLastMsg > 45000){               // 半开死区：主动换连接
+    if(now - _wsLastMsg > 45000){               // ① 半开死区：主动换连接
       try{ ws.onclose = null; ws.close(); }catch(e){}
       connectWS();                              // 立即重连，不等 3s 退避
       return;
     }
     if(now - _wsLastPing > 15000){
       _wsLastPing = now;
-      try{ ws.send(JSON.stringify({action:'ping'})); }catch(e){}
+      try{ ws.send(JSON.stringify({action:'ping'})); }
+      catch(e){                                  // send 报死：立即换连接（不再静默吞）
+        try{ ws.onclose = null; ws.close(); }catch(e2){}
+        connectWS();
+        return;
+      }
+    }
+    // ③ 事件链对账：90s 无任何非心跳帧（pong 正常回也算心跳）才触发，30s 节流
+    if(now - _wsLastEvent > 90000 && now - _wsLastPing < 20000 && !_wsReconciling){
+      _wsLastEvent = now - 60000;   // 节流：对账失败 30s 后才可再试
+      _wsReconcile();
     }
   }, 5000);
 }
 document.addEventListener('visibilitychange', ()=>{
-  if(!document.hidden && ws && ws.readyState === 1){ _wsLastPing = 0; }  // 回前台：立即补心跳
+  if(!document.hidden && ws && ws.readyState === 1){ _wsLastPing = 0; _wsLastEvent = Date.now(); }  // 回前台：补心跳+重置事件基线
 });
 
 function connectWS(){
@@ -629,7 +666,7 @@ function connectWS(){
   // 后端空闲则复位 busy（防 stuck busy 把后续消息全判成插话）
   try{ _verifyBusy().then(rb=>{ if(!rb && busy){ setBusy(false); curTurn=null; } }); }catch(e){}
     setOnline(true);
-    _wsLastMsg = Date.now(); _wsLastPing = 0;
+    _wsLastMsg = Date.now(); _wsLastPing = 0; _wsLastEvent = Date.now();
     _wsWatchdog();
     // 无论首次连接还是断线重连，都请求当前内存中的 session 历史——
     // 新设备/新浏览器连上来时也能看到正在进行的会话。
@@ -648,7 +685,12 @@ function connectWS(){
     }
   };
   ws.onerror = ()=>setOnline(false);
-  ws.onmessage = (ev)=>{ _wsLastMsg = Date.now(); onWSMessage(ev); };  // 任何帧都摸头（含 pong/_ping）
+  ws.onmessage = (ev)=>{
+    _wsLastMsg = Date.now();
+    try{ const _d = JSON.parse(ev.data); if(_d.type !== 'pong' && _d.type !== '_ping') _wsLastEvent = Date.now(); }
+    catch(e){ _wsLastEvent = Date.now(); }
+    onWSMessage(ev);
+  };  // 任何帧摸 _wsLastMsg；非心跳帧另摸 _wsLastEvent（事件链活性）
 }
 
 const msgArea = document.getElementById('msgArea');

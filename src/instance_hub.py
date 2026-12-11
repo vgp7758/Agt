@@ -142,6 +142,17 @@ def encode_workspace(workspace) -> str:
     return p.replace("\\", "-").replace("/", "-").replace(":", "-")
 
 
+def discovery_dir() -> Path:
+    """独立实例发现目录（用户提案 2026-12-12：单独启动的活实例也要在 hub 卡片列表
+    显示在线）：agt-web 启动后写 <repo>.json {repo,workspace,pid,port,started_at}，
+    退出时删；hub scan 读它收编 manual 句柄（pid 探活兜底清残留）。"""
+    return agt_home() / "hub" / "discovery"
+
+
+_PROBE_TTL = 5              # manual 实例 /api/status 探活缓存秒数（页面 3s 轮询，5s 足够）
+_PROBE_FRESH = 30           # 缓存超过此秒数视为过期不可用（退回 pid 探活口径）
+
+
 def decode_workspace(fixed_dir: str, base: Path | None = None) -> Path | None:
     """fixed-dir 目录名 → workspace 路径。真值优先 _origin.txt；否则盘符启发式
     （`X-...` → `X:\\` + 其余 '-'→'\\'；原路径含字面 '-' 时有歧义，仅作兜底）。"""
@@ -189,6 +200,8 @@ class InstanceHandle:
     port: int | None = None            # manual 模式登记的 HTTP 端口
     started_at: float = 0.0
     last_active: float = 0.0
+    turns: int = 0                     # 最近 session 完成轮数（hello 初值 + turn_end 增量；
+                                       # state.json 持久化——离线也有数，前端 +N 徽标数据源）
     ready: asyncio.Event | None = None  # hello 到达置位（start 等待者用）
     log_fh = None
 
@@ -340,6 +353,7 @@ class InstanceHub:
         self._exit_watchers: dict[str, asyncio.Task] = {}
         self._started = time.time()
         self._disk_la_cache: dict[str, tuple] = {}   # repo → (计算时刻, 磁盘活跃 mtime)
+        self._probe_cache: dict[str, tuple] = {}     # repo → (探活时刻, /api/status 结果 dict)——manual 实例
 
     # ---------- 注册表 ----------
 
@@ -396,7 +410,54 @@ class InstanceHub:
                             h.pid = None   # 已死：清 pid 防 status 误判 alive，时间戳保留
                     self.instances[d.name] = h
                 self.repos[d.name] = info
+        self._adopt_discoveries()
         self._save_state()
+
+    def _adopt_discoveries(self):
+        """独立实例发现收编（用户提案 2026-12-12：单独启动的活实例也要在 hub 卡片
+        显示在线）：读 discovery/<repo>.json → pid 探活 → 建/替换 manual 句柄。
+        · pid 已死 → 删发现文件（进程被硬杀的残留），不动既有句柄；
+        · 既有句柄是活的（桥在线 / 启动中 pid 活）→ 不动（同 workspace 不会并存
+          独立实例与 hub 子进程——端口/会档冲突，用户只会跑一个）；
+        · 既有句柄已死（pid None 或不活、桥未连）→ 用独立实例替换。"""
+        dd = discovery_dir()
+        try:
+            files = sorted(dd.glob("*.json")) if dd.is_dir() else []
+        except OSError:
+            return
+        for f in files:
+            try:
+                rec = json.loads(f.read_text(encoding="utf-8")) or {}
+            except Exception:
+                rec = {}
+            repo = str(rec.get("repo") or f.stem)
+            pid = int(rec.get("pid") or 0)
+            if not pid or not self._pid_alive(pid):
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if repo not in self.repos:
+                continue                      # workspace 无存档目录：scan 还不认识它——下次 scan 后再收
+            h = self.instances.get(repo)
+            if h is not None:
+                h_alive = h.online or (h.pid and self._pid_alive(h.pid)) \
+                    or (h.proc is not None and h.proc.returncode is None)
+                if h_alive:
+                    continue
+                if h.mode == "manual" and h.pid == pid and h.port == (rec.get("port") or h.port):
+                    continue                  # 已是同一条登记
+            info = self.repos.get(repo)
+            nh = InstanceHandle(repo=repo, workspace=info.workspace if info else None,
+                                mode="manual", pid=pid, port=int(rec.get("port") or 0) or None,
+                                last_active=h.last_active if h is not None else time.time(),
+                                started_at=float(rec.get("started_at") or 0.0)
+                                            or (h.started_at if h is not None else time.time()))
+            if h is not None:
+                self._detach_handle(h, notify=False)
+            self.instances[repo] = nh
+            print(f"[hub] 🔎 发现独立实例 {repo}（pid {pid}，端口 {nh.port}）")
 
     def _load_state(self) -> dict:
         try:
@@ -410,7 +471,8 @@ class InstanceHub:
             out = {}
             for repo, h in self.instances.items():
                 out[repo] = {"pid": h.pid, "mode": h.mode, "port": h.port,
-                             "last_active": h.last_active, "started_at": h.started_at}
+                             "last_active": h.last_active, "started_at": h.started_at,
+                             "turns": h.turns}
             self._state_path.write_text(json.dumps(out, ensure_ascii=False, indent=1),
                                         encoding="utf-8")
         except Exception:
@@ -487,10 +549,11 @@ class InstanceHub:
              "managed": False, "online": False, "pid": None, "alive": False,
              "mem_mb": 0.0, "mode": None, "port": None,
              "last_active": 0.0, "started_at": 0.0,
-             "model": "", "version": ""}
+             "model": "", "version": "", "turns": 0, "busy": False}
         if h is not None:
             d.update(managed=True, online=h.online, pid=h.pid, mode=h.mode, port=h.port,
-                     last_active=h.last_active, started_at=h.started_at)
+                     last_active=h.last_active, started_at=h.started_at,
+                     turns=h.turns)   # 完成轮数（+N 徽标数据源，用户提案 2026-12-12）
             if h.mode == "subprocess" and h.proc is not None:
                 d["alive"] = h.proc.returncode is None
             elif h.pid:
@@ -500,6 +563,25 @@ class InstanceHub:
             if h.hello:
                 d["model"] = h.hello.get("model", "")
                 d["version"] = h.hello.get("version", "")
+            # manual（独立实例，用户提案 2026-12-12）：无桥 ws——在线/模型/轮数/忙闲取
+            # /api/status 探活缓存；缓存未就绪时退回 pid 探活口径（进程在=服务在）
+            if h.mode == "manual":
+                pc = self._probe_cache.get(repo)
+                res = pc[1] if (pc and time.time() - pc[0] < _PROBE_FRESH) else None
+                if res is not None:
+                    d["online"] = bool(res.get("ok"))
+                    if res.get("ok"):
+                        d["model"] = res.get("model") or d["model"]
+                        d["busy"] = bool(res.get("busy"))
+                        try:
+                            h.turns = int(res.get("session_turns") or 0)
+                        except (TypeError, ValueError):
+                            pass
+                        d["turns"] = h.turns
+                        h.last_active = max(h.last_active or 0.0, time.time() if res.get("busy") else 0.0)
+                        d["last_active"] = h.last_active
+                else:
+                    d["online"] = bool(h.pid and self._pid_alive(h.pid))
         # 磁盘活跃兜底：取 handle 时间戳与 sessions/ 最新写入的真值者——从未被 hub
         # 管理过的 repo（无 handle）也有真实「最近活跃」，倒序排序随之有意义
         d["last_active"] = max(d["last_active"] or 0.0, self._disk_last_active(repo))
@@ -685,7 +767,13 @@ class InstanceHub:
 
     async def send_message(self, repo: str, text: str, images: list | None = None) -> dict:
         """消息激活链：查注册表 → 未跑则拉子进程（等 hello）→ 消息经桥注入。
-        返回 {"ok": bool, "msg": str, "woken": bool}。"""
+        返回 {"ok": bool, "msg": str, "woken": bool}。
+        manual（独立实例，用户提案 2026-12-12）：探活可达 → 转发到它自己的
+        /api/callback（X-Cb-Token）；不可达 → 报错（不拉子进程——pid 还在，
+        拉起会与它抢会档）。"""
+        h = self.instances.get(repo)
+        if h is not None and h.mode == "manual":
+            return await self._send_to_manual(h, text, images)
         woken = False
         async with self.get_lock(repo):
             h = self.instances.get(repo)
@@ -705,6 +793,69 @@ class InstanceHub:
                         "msg": f"消息注入失败：{type(e).__name__}: {e}"}
             return {"ok": True, "woken": woken,
                     "msg": ("🚀 实例已唤醒，消息已注入" if woken else "✅ 消息已注入")}
+
+    # ---------- 独立实例（manual）：探活 + 消息转发（用户提案 2026-12-12） ----------
+
+    def _probe_one(self, h: InstanceHandle) -> dict:
+        """POST http://127.0.0.1:<port>/api/status（1.5s）→ {ok, busy, session_turns,
+        model…}；不可达 → {ok: False, err}。结果写 _probe_cache[repo]。"""
+        import urllib.request
+        res = {"ok": False}
+        if h.port:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{h.port}/api/status", method="POST", data=b"{}",
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=1.5) as r:
+                    res = json.loads(r.read().decode("utf-8", "replace")) or {}
+                res["ok"] = bool(res.get("ready", True))
+            except Exception as e:
+                res = {"ok": False, "err": f"{type(e).__name__}"}
+        self._probe_cache[h.repo] = (time.time(), res)
+        return res
+
+    async def probe_manuals(self):
+        """并发刷新全部 manual 句柄的探活缓存（过期的才探；to_thread 不卡 hub loop）。"""
+        now = time.time()
+        stale = [h for h in self.instances.values()
+                 if h.mode == "manual" and h.pid
+                 and now - self._probe_cache.get(h.repo, (0.0, None))[0] >= _PROBE_TTL]
+        if stale:
+            await asyncio.gather(*(asyncio.to_thread(self._probe_one, h) for h in stale),
+                                 return_exceptions=True)
+
+    async def _send_to_manual(self, h: InstanceHandle, text: str, images: list | None) -> dict:
+        res = await asyncio.to_thread(self._probe_one, h)
+        if not h.port or not res.get("ok"):
+            return {"ok": False, "woken": False,
+                    "msg": f"独立实例不可达（pid {h.pid}，端口 {h.port or '—'}）——"
+                           "可能刚退出；hub 不会另拉子进程（避免与它抢会档）"}
+        token = ""
+        try:
+            s = agt_home() / "settings.json"
+            if s.exists():
+                token = str((json.loads(s.read_text(encoding="utf-8")) or {}).get("callback_token") or "")
+        except Exception:
+            token = ""
+        if not token:
+            return {"ok": False, "woken": False,
+                    "msg": "settings.json 无 callback_token——无法向独立实例注入消息"}
+        import urllib.request
+        payload = json.dumps({"text": text, "source": "instance-hub",
+                              **({"images": images} if images else {})}, ensure_ascii=False).encode("utf-8")
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{h.port}/api/callback", method="POST",
+                                         data=payload,
+                                         headers={"Content-Type": "application/json",
+                                                  "X-Cb-Token": token})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read().decode("utf-8", "replace")[:200]
+            h.last_active = time.time()
+            return {"ok": True, "woken": False,
+                    "msg": f"✅ 已转发到独立实例 :{h.port}（{body}）——打开它的实例页查看"}
+        except Exception as e:
+            return {"ok": False, "woken": False,
+                    "msg": f"转发到独立实例 :{h.port} 失败：{type(e).__name__}: {e}"}
 
     def _notify_pages(self, repo: str, ev: dict):
         for c in list(self.pages.get(repo) or []):
@@ -748,6 +899,11 @@ class InstanceHub:
                         h.pid = d.get("pid") or h.pid
                         h.started_at = h.started_at or time.time()
                         h.last_active = time.time()
+                        # turns 初值（用户提案 2026-12-12：卡片 +N 徽标——距上次选中新增轮数）
+                        try:
+                            h.turns = int(d.get("turns") or h.turns or 0)
+                        except (TypeError, ValueError):
+                            pass
                         if h.ready is None:
                             h.ready = asyncio.Event()
                         if not h.ready.is_set():
@@ -758,7 +914,12 @@ class InstanceHub:
                                                   "text": "✅ 实例已连接（hub 桥模式）"})
                     elif t == "event":
                         h.last_active = time.time()
-                        self._notify_pages(repo, d.get("ev") or {})
+                        ev = d.get("ev") or {}
+                        # turn_end 增量（events 事件字段名是 "event"；answer 之外的
+                        # turn_end 每轮恰一次——完成轮数 +1，前端 +N 徽标数据源）
+                        if ev.get("event") == "turn_end" or ev.get("type") == "turn_end":
+                            h.turns += 1
+                        self._notify_pages(repo, ev)
                     elif t == "rpc_resp":
                         # rpc 响应只回发起页面：rid 形如 "p<pid_seq>"——找到对应页签定向回发
                         rid = str(d.get("rid") or "")
@@ -931,6 +1092,12 @@ class InstanceHub:
 
     async def api_instances(self, request: web.Request):
         self.scan()
+        # manual（独立实例）探活先行（用户提案 2026-12-12）——并发 to_thread 不卡 loop，
+        # 5s TTL；list_status 读缓存出在线/模型/轮数/忙闲
+        try:
+            await self.probe_manuals()
+        except Exception:
+            pass
         return web.json_response({"instances": self.list_status(),
                                  "hub": {"port": self._port, "started_at": self._started}})
 
@@ -1217,6 +1384,16 @@ class InstanceHub:
             self.scan()
         if repo not in self.repos:
             return web.json_response({"error": f"未知 repo：{repo}"}, status=404)
+        # 独立实例（manual）在线 → /<repo>/ 直跳它自己的服务（用户提案 2026-12-12）：
+        # 它没有桥，hub 代服务页面会显示离线；302 到同 host 换端口（远端访问 hub 时
+        # 127.0.0.1 会错——用 request.url.origin 保 hostname）
+        if not sub and not request.query.get("hub"):
+            h = self.instances.get(repo)
+            if h is not None and h.mode == "manual" and h.port:
+                pc = self._probe_cache.get(repo)
+                if pc and pc[1].get("ok"):
+                    from yarl import URL as _URL
+                    raise web.HTTPFound(str(_URL(str(request.url)).origin().with_port(h.port)) + "/")
         if not sub:
             sub = "index.html"
         elif sub.startswith("agents/"):

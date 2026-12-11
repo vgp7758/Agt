@@ -20,10 +20,10 @@ InstanceHub（aiohttp，9100，机器级单例）
 agT 实例子进程（chat.py --hub …，headless：不绑 HTTP server，agent 主循环照常）
 ```
 
-- **无端口实例**：实例由 hub `subprocess` 拉起（`python chat.py --hub ws://127.0.0.1:9100/ws/instance/<fixed-dir> --workspace <path>`，cwd=workspace，Windows CREATE_NO_WINDOW）。`--workspace` 在 chat.py 模块顶部**任何重量级 import 之前**早期 chdir——`real_tools.WORKSPACE`/`session.REPOS_DIR` 都是 import 期快照，晚 chdir 全指错。
-- **消息激活**：页面向某 repo 发消息时 hub 才拉起对应实例（等 hello 注册，超时 120s；冷启典型 10-60s，页面先显"🚀 正在唤醒…"）。
+- **无端口实例**：实例由 hub `subprocess` 拉起（`python -u chat.py --hub ws://127.0.0.1:9100/ws/instance/<fixed-dir> --workspace <path>`，`-u` 无缓冲——取证教训见后记五；cwd=workspace，Windows CREATE_NO_WINDOW）。`--workspace` 在 chat.py 模块顶部**任何重量级 import 之前**早期 chdir——`real_tools.WORKSPACE`/`session.REPOS_DIR` 都是 import 期快照，晚 chdir 全指错。
+- **消息激活**：页面向某 repo 发消息时 hub 才拉起对应实例（等 hello 注册总超时 600s + 0.5s 轮询——进程死亡 <1s 提前检出、装配慢不杀；轻仓库冷启典型 10-60s、重仓库可达 2-5 分钟，页面先显"🚀 正在唤醒…"）。
 - **不自动杀**：启停全手动（hub 管理页按钮 / `POST /api/instances/<id>/start|stop`），无 idle 回收（用户裁定）。stop = 桥内 shutdown 优雅退 → 3s 不退 terminate → 再 3s 不退 kill。
-- **注册表真源**：扫 `repos_root()`（~/.agt/repos/*，目录名 = workspace 路径编码，`session._repo_key` 同规则：`D:\AI_Usings\Agt` → `D--AI_Usings-Agt`）+ `_origin.txt`（编码真值，解码优先）+ `~/.agt/hub/state.json`（repo→pid/last_active/mode 持久化，**无端口池**——用户裁定取消）。手工 HTTP 模式实例只登记（`POST /api/instances/<id>/register`）不重复拉起。
+- **注册表真源**：扫 `repos_root()`（~/.agt/repos/*，目录名 = workspace 路径编码，`session._repo_key` 同规则：`D:\AI_Usings\Agt` → `D--AI_Usings-Agt`）+ `_origin.txt`（编码真值，解码优先）+ `~/.agt/hub/state.json`（repo→pid/last_active/mode 持久化，**无端口池**——用户裁定取消）。手工 HTTP 模式实例只登记（`POST /api/instances/<id>/register`）不重复拉起。⚠️ scan 恢复语义只属于启动时刻——运行期轮询绝不覆写活句柄（后记五真凶 B）。
 - **并发安全**：per-repo `asyncio.Lock`（同 repo 并发激活只拉一次；Lock 不可重入——`send_message` 激活链持锁直调 `_start_instance_locked`，不得走公开入口二次抢锁）；拉起前探活（桥 online / proc 存活 / state.json pid）防重复。
 
 ## 桥协议（hub↔实例注册 WS 上的 JSON 帧）
@@ -69,10 +69,7 @@ agT 实例子进程（chat.py --hub …，headless：不绑 HTTP server，agent 
 
 ## 消息激活链（P0 闭环）
 
-页面文本 → hub 查注册表 → 未跑则拉起子进程（等 hello ≤120s）→ 消息经桥 WS 注入
-（`_handle_user_input` 文本路径：忙→插话队列 / 闲→work_q 开新轮）→ 事件流经 sink→桥→
-hub→页面 WS 原样回传。审批请求（approval_request 事件 + approval_response action）同链路
-双向转发，无需特判。
+页面文本 → hub 查注册表 → 未跑则拉起子进程（等 hello ≤600s，0.5s 轮询：进程死亡 <1s 提前检出、进程活着=装配慢不杀——旧 120s 一刀切见后记五）→ 消息经桥 WS 注入（`_handle_user_input` 文本路径：忙→插话队列 / 闲→work_q 开新轮）→ 事件流经 sink→桥→hub→页面 WS 原样回传。审批请求（approval_request 事件 + approval_response action）同链路双向转发，无需特判。
 
 ## WebUI 双形态兼容（同一份 index.html）
 
@@ -238,6 +235,41 @@ web_main 的 `from server import …` 在 build_agent **之前**——server 先
 ### 教训
 
 hub_main 作为 web_main 的「无端口精简版」，凡是 web_main 有的启动期链路（import 顺序见后记三、会话恢复见本条）都要逐一对账——精简时漏掉的每一步都会在运行时以不同症状冒出来。
+
+## 后记五：重仓库冷装配 offline 双真凶根治——启动超时 120s 一刀切 + scan 覆写活句柄（2026-12-11，用户实锤，commits 82d56a7 + 6c7f81b）
+
+用户报告「发送消息 2 分钟后又 offline 了」（comfy 实例，`E--Programs-comfy`）。排查出**两次死亡、两个独立真凶**，均已修复并 e2e 验证。
+
+### 真凶 A：启动超时 120s 一刀切（commit 82d56a7）
+
+- **根因**：hub 拉起实例后单次 `asyncio.wait_for(h.ready.wait(), 120s)` 就杀。comfy 重冷装配 ~2 分钟（7 个 MCP 含 npx/OAuth + 21MB 会话/13k 步 + 48 子 Agent + 收藏服务拉起），实例刚完成"按会话存档恢复模型"、hello 在途，120s 超时恰好触发 → terminate。**进程活着 = 装配慢，不是卡死**。
+- **修法**：`_START_TIMEOUT` 120→600s + 改 0.5s **轮询等待**取代单次 wait_for：
+  1. 进程装配中死亡 → **<1s 提前报错**（`_watch_exit` 已 detach + 通知页面，不重复清理）；
+  2. 进程活着未注册 = 装配慢 → 继续等，不杀；
+  3. 真超时杀之前，往实例日志写取证注记（时间/超时值/最后状态），不再留白。
+- **取证教训（当场踩到）**：实例 stdout 块缓冲，被 terminate 时全部 print 丢失——死因一度无从查起（日志里只剩 npx stderr 与 logging 行；对照优雅退出的 run 全部 print 都在）。修复：spawn 加 `sys.executable, "-u"` 无缓冲 + `run_cli` 里 `sys.stdout.reconfigure(line_buffering=True)`——hub 的 `▶拉起/⏹退出/🔌断连` print 实时落日志。
+- 页面提示同步：hub.html 发消息条 placeholder 改「轻仓库约 30s、重仓库冷装配可达 2-5 分钟」。
+
+### 真凶 B：scan 覆写活句柄（commit 6c7f81b，fc09353 引入的回归）
+
+- **根因**：`/api/instances` 页面每 3s 轮询调 `scan()`；fc09353（state.json 恢复历史句柄）版 scan **无条件**用 state 壳句柄覆写 `self.instances[name]`——proc/ws/hello/ready 全丢。后果链：hello 到达时 `ws_instance` 捡到的已是壳句柄 → 注册信号置位**壳**的 ready → `start_instance` 轮询苦等**原句柄**永远不置位 → 600s 超时把桥接完好的活实例杀掉。
+- **铁证（两信号矛盾锁定）**：hub 日志打出 `✅ …已注册（pid 12604，模型 basalt）`，同一时刻 API 却显示 `online=false, model=""`——带 ws/hello 的真句柄被壳换掉。
+- **修法**：scan 的恢复语义**只属于启动时刻**——`d.name not in self.instances` 才从 state.json 补壳，运行期轮询绝不覆写活句柄。
+- 附带处置：被杀实例泄漏的 comfy_te 服务进程树清理、8388 端口释放。
+
+### 验证（全绿）
+
+- **冒烟 8/8**（6 原有 + 2 新回归）：
+  - `test_scan_never_clobbers_live_handles`——断言 scan 前后句柄**对象同一性**（正是原 clobber 点）；
+  - `test_start_early_death_detection`——mock 实例 1s 后 `exit(3)`，断言 <30s 检出报错且带 rc（不再白等满超时）。
+- **e2e**：hub 以新代码重启（后台服务）→ POST start → comfy 装配 → hello 注册成功 → **连续 3 轮轮询（每轮都触发 scan，即原 clobber 点）全部 `online=True pid=13284 model=basalt` 稳定不漂移**。
+- 实例日志顺带验证后记四修复生效：会话 `comfy-aigc`（2060 轮）自动恢复、RAG 预热 ✓。
+
+### 教训（已入长期记忆）
+
+1. **状态恢复逻辑必须先查内存活句柄**——恢复是"没有才补"的兜底，不是"有也替换"的覆写；
+2. 被 3s 轮询端点调用的全量 scan 必须**幂等合并**，不得有破坏性副作用；
+3. 「慢」与「死」要分开判：活性检测只在**进程死亡**时快速失败，装配慢给足预算。
 
 ## 相关页面
 

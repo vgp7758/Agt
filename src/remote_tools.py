@@ -167,42 +167,75 @@ def _http_json(url: str, payload: dict | None, timeout: float) -> tuple[bool, di
         return False, f"{type(e).__name__}: {e}"
 
 
+def _hub_repo_of(url: str) -> str:
+    """url 是否指向「实例 Hub 代服务的实例」——http://host:9100/<repo>（路径恰一段、非 api）。
+    hub 子进程实例 headless 无端口，只能经 hub 的 /<repo>/api/*、/<repo>/ws 可寻址 API 面访问
+    （2026-12-12 用户实锤：remote_connect 填 hub 实例页 URL 连不上）。返回 repo 名，非 hub 形态返回空串。"""
+    try:
+        from urllib.parse import urlsplit as _us
+        sp = _us(url if "://" in url else "http://" + url)
+        segs = [s for s in (sp.path or "").split("/") if s]
+        return segs[0] if len(segs) == 1 and segs[0] != "api" else ""
+    except Exception:
+        return ""
+
+
 def probe_server(url: str) -> dict | None:
-    """探测远端（POST /api/status）→ 摘要 dict；失败返回 None。"""
+    """探测远端（POST /api/status）→ 摘要 dict；失败返回 None。
+    hub 休眠实例（hub=True, offline=True, ready=False）→ 注册为 sleeping（首条消息/工具调用
+    由 hub 自动唤醒）——连接不必等冷启，看板轮询 status 也不会把它拉起来。"""
     url = (url or "").strip().rstrip("/")
     if not url:
         return None
     if not url.startswith(("http://", "https://")):
         url = "http://" + url
     ok, st = _http_json(f"{url}/api/status", None, PROBE_TIMEOUT)
-    if not ok or not isinstance(st, dict) or not st.get("ready"):
+    if not ok or not isinstance(st, dict):
         return None
     # url 以归一形态存表（2026-10-11）：localhost → 127.0.0.1——remote_list 显示直观，
     # 且任何后续直接用 it['url'] 拼请求的代码（team_tools 等）自动避开 IPv6 ::1 陷阱
-    return {"url": _norm_loopback(url), "status": "online",
+    url = _norm_loopback(url)
+    hub_repo = _hub_repo_of(url)
+    if st.get("hub") and st.get("offline"):
+        return {"url": url, "status": "sleeping", "hub": True, "repo": str(st.get("repo") or hub_repo),
+                "tools_count": 0, "session_name": st.get("session_name") or "",
+                "model": st.get("model") or "", "recap": "", "checked_at": time.time()}
+    if not st.get("ready"):
+        return None
+    info = {"url": url, "status": "online",
             "tools_count": st.get("tools_count") or 0,
             "session_name": st.get("session_name") or "",
             "model": st.get("model") or "",
             "recap": (st.get("recap") or "")[:200],   # 实例级 recap（远端看板展示，2026-09-30）
             "checked_at": time.time()}
+    if hub_repo:
+        info["hub"] = True
+    return info
 
 
 def _auto_server_id(url: str, existing: set) -> str:
     """从 url 推导默认 server_id（remote_connect 未传时的自动生成）。
     127.0.0.1/localhost → agt-{port}（本地隧道场景端口是唯一区分维度——如 SSH 隧道 8300→远端 8000）；
-    远程主机 → agt-{host}-{port}（清洗非法字符）。冲突时 -2/-3 递增。"""
+    远程主机 → agt-{host}-{port}（清洗非法字符）；hub 代服务实例 → hub-{repo 去盘符前缀}
+    （同一 hub 下多个实例同端口，必须按 repo 区分）。冲突时 -2/-3 递增。"""
     import re as _re
     from urllib.parse import urlparse as _up
-    try:
-        u = _up(url if "//" in url else "http://" + url)
-        host, port = (u.hostname or "remote"), u.port
-    except Exception:
-        host, port = "remote", None
-    if host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
-        base = f"agt-{port}" if port else "agt-local"
+    hub_repo = _hub_repo_of(url)
+    if hub_repo:
+        # D--Project-GameFramework → Project-GameFramework（去盘符前缀，保留可读性）
+        tail = hub_repo[hub_repo.index("--") + 2:] if "--" in hub_repo[:4] else hub_repo
+        base = "hub-" + (_re.sub(r"[^0-9a-zA-Z-]+", "-", tail).strip("-") or "inst")
     else:
-        h = _re.sub(r"[^0-9a-zA-Z-]+", "-", host).strip("-")
-        base = f"agt-{h}-{port}" if port else f"agt-{h}"
+        try:
+            u = _up(url if "//" in url else "http://" + url)
+            host, port = (u.hostname or "remote"), u.port
+        except Exception:
+            host, port = "remote", None
+        if host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+            base = f"agt-{port}" if port else "agt-local"
+        else:
+            h = _re.sub(r"[^0-9a-zA-Z-]+", "-", host).strip("-")
+            base = f"agt-{h}-{port}" if port else f"agt-{h}"
     sid, n = base, 2
     while sid in existing:
         sid = f"{base}-{n}"
@@ -236,8 +269,13 @@ def connect(server_id: str, url: str) -> str:
                 del REMOTE_SERVERS[k]
         REMOTE_SERVERS[server_id] = info
     _persist_current()
+    if info.get("status") == "sleeping":
+        return (f"✅ 已连接 '{server_id}' → {info['url']}（hub 实例·休眠——首条消息/工具调用自动唤醒，"
+                f"冷启约 30s~5min；也可在 hub 页手动启动）。"
+                f"远端工具用 remote_call_tool(remote_instance_id=\"{server_id}\", name=..., arguments=...) 执行。")
     return (f"✅ 已连接 '{server_id}' → {info['url']}"
-            f"（{info['tools_count']} 工具 · session={info['session_name']} · model={info['model']}）。"
+            f"（{info['tools_count']} 工具 · session={info['session_name']} · model={info['model']}"
+            f"{' · hub 代服务' if info.get('hub') else ''}）。"
             f"远端工具用 remote_call_tool(remote_instance_id=\"{server_id}\", name=..., arguments=...) 执行。")
 
 

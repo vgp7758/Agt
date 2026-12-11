@@ -90,6 +90,8 @@ _START_TIMEOUT = 600        # 等 hello 注册总超时（用户实锤 2026-12-1
                             # 一刀切把「装配已完成、hello 在途」的实例 terminate 了。进程活着=装配慢
                             # 不是卡死，给足 600s；进程死亡由轮询 <1s 提前检出，不会白等）
 _STOP_GRACE = 3             # shutdown 后等优雅退出的秒数
+_WAKE_WAIT = 150            # 显式跨实例请求触发唤醒后的等待上限（轻仓库 ~25s、重仓库可达 2-5min；
+                            # 超时不打断拉起——后台继续装配，之后请求即命中在线）
 STATIC_DIR = _SRC_DIR / "static"
 
 # 实例页根路径别名（/<repo>/<别名> → src/static/<页面>）——与 server.py 根路由一一对应
@@ -215,6 +217,7 @@ class PageClient:
     pid: int
     ws: "web.WebSocketResponse"
     repo: str
+    remote: bool = False     # True = 远端别名连接（/<repo>/ws，跨实例 remote_message/ask）
 
 
 # ============================== 离线历史 reader（复用 session 渲染代码） ==============================
@@ -611,6 +614,26 @@ class InstanceHub:
         async with self.get_lock(repo):
             return await self._start_instance_locked(repo, timeout)
 
+    async def _wake_instance(self, repo: str, wait: float = _WAKE_WAIT) -> InstanceHandle | None:
+        """显式跨实例请求触发唤醒（用户实锤 2026-12-12：hub 桥里的实例连不上）——消息激活
+        语义的延伸：远端消息/工具调用/ask 算"发消息"，状态探测不算（看板轮询不拉起实例）。
+        与 start_instance 的区别：调用方不持锁；等待有上限（远端客户端有自己的超时），
+        超时不打断拉起（后台继续装配）。失败返回 None；超时返回当前句柄（online 由调用方判）。"""
+        def _swallow(t):
+            try:
+                if not t.cancelled() and t.exception() is not None:
+                    pass   # 拉起失败已由 start_instance 写取证日志，这里只需不告警
+            except Exception:
+                pass
+        try:
+            task = asyncio.ensure_future(self.start_instance(repo))
+            task.add_done_callback(_swallow)
+            return await asyncio.wait_for(asyncio.shield(task), timeout=wait)
+        except asyncio.TimeoutError:
+            return self.instances.get(repo)
+        except Exception:
+            return None
+
     async def _start_instance_locked(self, repo: str, timeout: int = _START_TIMEOUT) -> InstanceHandle:
         """start_instance 的锁内实现（调用方须已持有该 repo 锁——asyncio.Lock 不可重入，
         send_message 激活链持锁直调本函数，不得再走公开入口二次抢锁）。"""
@@ -962,12 +985,23 @@ class InstanceHub:
         if info is None:
             return web.json_response({"error": f"未知 repo：{repo}"}, status=404)
         self._page_seq += 1
-        c = PageClient(pid=self._page_seq, ws=web.WebSocketResponse(heartbeat=30), repo=repo)
+        # 远端别名 /<repo>/ws（用户实锤 2026-12-12：hub 桥里的实例无法被 remote_connect）：
+        # 与浏览器页面同一端点语义（事件原样转发），但握手精简——不发模型清单/会话列表
+        # （remote_message 每条消息新建一个短连接，冷读历史会拖慢投递）；远端连接的显式
+        # 请求（ask 等非离线子集 action）可唤醒实例（见 _handle_page_input）。
+        remote = not request.path.startswith("/ws/page/")
+        c = PageClient(pid=self._page_seq, ws=web.WebSocketResponse(heartbeat=30), repo=repo,
+                       remote=remote)
         await c.ws.prepare(request)
         self.pages.setdefault(repo, []).append(c)
         h = self.instances.get(repo)
         online = h is not None and h.online
-        # 连接握手：系统消息 + （离线时）会话列表 + 最近会话离线历史
+        if remote:
+            await _safe_send(c.ws, {"type": "system", "hub": True, "remote": True,
+                                    "text": ("已连接（hub 桥模式·远端）。" if online else
+                                             "hub 形态：实例未运行——发消息将自动唤醒实例。")})
+            return await self._page_loop(c, repo, info)
+        # 连接握手：系统消息 + 会话列表 + 最近会话离线历史
         try:
             if online and h.hello:
                 await _safe_send(c.ws, {"type": "system",
@@ -991,6 +1025,10 @@ class InstanceHub:
                 pass
         except Exception:
             pass
+        return await self._page_loop(c, repo, info)
+
+    async def _page_loop(self, c: PageClient, repo: str, info: RepoInfo):
+        """页面/远端连接的收帧循环 + 断连清理（ws_page 两种握手共用）。"""
         try:
             async for msg in c.ws:
                 if msg.type != WSMsgType.TEXT:
@@ -1020,6 +1058,20 @@ class InstanceHub:
             if action == "ping":
                 await _safe_send(c.ws, {"type": "pong"})
                 return
+            # 远端别名连接的显式请求（remote_ask 的 ask 等）：实例休眠 → 唤醒后转发
+            # （消息激活语义的延伸：跨实例的显式请求算"发消息"；浏览器页面的轮询类 action
+            # 不算——离线打开页面不得把实例拉起来）
+            if not online and c.remote and action not in ("list_sessions", "current_history",
+                                                          "expand_history"):
+                try:
+                    h = await self._wake_instance(repo)
+                except Exception:
+                    h = None
+                online = h is not None and h.online
+                if not online:
+                    await _safe_send(c.ws, {"type": "system",
+                                            "text": "⚠️ 实例唤醒中/失败（重仓库冷装配可达 2-5 分钟）——稍后重试"})
+                    return
             if online:
                 self._rid_seq += 1
                 rid = f"p{c.pid}_{self._rid_seq}"
@@ -1301,6 +1353,37 @@ class InstanceHub:
         except Exception:
             return None
 
+    async def _bridge_http(self, h: InstanceHandle, request: web.Request,
+                           path: str = "", timeout: float = 90):
+        """把一次 HTTP 请求经桥交给实例进程内的 FastAPI app 执行（P1 HTTP 桥转发核心）。
+        path 空 = request.rel_url（含 query string）。超时/桥断/实例异常 → 带 hub 标记的 JSON。"""
+        body = await request.read()
+        self._http_seq += 1
+        rid = f"h{self._http_seq}"
+        frame = {"type": "http", "rid": rid, "method": request.method,
+                 "path": path or str(request.rel_url),
+                 "headers": {"content-type": request.headers.get("Content-Type", "")},
+                 "body_b64": base64.b64encode(body).decode() if body else ""}
+        fut = asyncio.get_running_loop().create_future()
+        self._pending_http[rid] = fut
+        try:
+            await self.bridge_send(h, frame)
+            resp = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._pending_http.pop(rid, None)
+            return web.json_response({"error": f"实例 {int(timeout)}s 未响应该端点（桥转发超时）", "hub": True},
+                                     status=504)
+        except Exception as e:
+            self._pending_http.pop(rid, None)
+            return web.json_response({"error": f"桥转发失败：{type(e).__name__}: {e}", "hub": True},
+                                     status=502)
+        if resp.get("err"):
+            return web.json_response({"error": f"实例执行异常：{resp['err']}", "hub": True},
+                                     status=502)
+        raw = base64.b64decode(resp.get("body_b64") or "")
+        return web.Response(body=raw, status=int(resp.get("status") or 200),
+                            content_type=str(resp.get("content_type") or "text/plain"))
+
     async def api_fallback(self, request: web.Request):
         """未注册的 /api/* → P1 HTTP 桥转发（用户实锤 2026-12-11：media5060 按钮 501）。
         Referer 定位 repo → 在线实例经桥把请求交给实例进程内的 FastAPI app 执行
@@ -1313,32 +1396,56 @@ class InstanceHub:
                 {"error": "hub 形态不支持该端点（实例未运行/非实例页来源）——发消息唤醒实例后重试，"
                           "或直连实例模式使用",
                  "hub": True}, status=501)
-        body = await request.read()
-        self._http_seq += 1
-        rid = f"h{self._http_seq}"
-        frame = {"type": "http", "rid": rid, "method": request.method,
-                 "path": str(request.rel_url),          # 含 query string
-                 "headers": {"content-type": request.headers.get("Content-Type", "")},
-                 "body_b64": base64.b64encode(body).decode() if body else ""}
-        fut = asyncio.get_running_loop().create_future()
-        self._pending_http[rid] = fut
+        return await self._bridge_http(h, request)   # 插件路由/资产读取都属慢操作余量：90s
+
+    # ---------- 实例的可寻址 API 面（/<repo>/api/*、/<repo>/ws） ----------
+
+    def _offline_status(self, repo: str) -> dict:
+        """休眠实例的 /api/status 应答（与直连实例 /api/status 同键名、ready=False）——
+        remote_connect 据此把 hub 休眠实例注册为 sleeping；hub 合成，不惊动实例。"""
         try:
-            await self.bridge_send(h, frame)
-            resp = await asyncio.wait_for(fut, timeout=90)   # 插件路由/资产读取都属慢操作余量
-        except asyncio.TimeoutError:
-            self._pending_http.pop(rid, None)
-            return web.json_response({"error": "实例 90s 未响应该端点（桥转发超时）", "hub": True},
-                                     status=504)
-        except Exception as e:
-            self._pending_http.pop(rid, None)
-            return web.json_response({"error": f"桥转发失败：{type(e).__name__}: {e}", "hub": True},
-                                     status=502)
-        if resp.get("err"):
-            return web.json_response({"error": f"实例执行异常：{resp['err']}", "hub": True},
-                                     status=502)
-        raw = base64.b64decode(resp.get("body_b64") or "")
-        return web.Response(body=raw, status=int(resp.get("status") or 200),
-                            content_type=str(resp.get("content_type") or "text/plain"))
+            st = self.status(repo)
+        except Exception:
+            st = {}
+        return {"ready": False, "hub": True, "offline": True, "repo": repo,
+                "workspace": st.get("workspace"), "session_name": "", "model": "",
+                "tools_count": 0, "busy": False, "session_turns": st.get("turns") or 0,
+                "last_active": st.get("last_active") or 0, "recap": "",
+                "msg": "实例休眠（hub 子进程形态）——发消息/工具调用自动唤醒（冷启约 30s~5min）"}
+
+    async def api_repo_bridge(self, request: web.Request):
+        """ANY /<repo>/api/<rest> —— hub 子进程实例的「可寻址 API 面」（用户实锤 2026-12-12：
+        独立实例 remote_connect("http://127.0.0.1:9100/<repo>") 连不上 hub 桥里的实例——
+        实例 headless 无端口，/api/status 探测落静态路由 404）。路径里的 repo 定位实例
+        （不依赖 Referer），请求经桥原样交给实例进程内 FastAPI app：
+        · status：休眠 → 合成 ready=False 应答、**不唤醒**（看板轮询不算消息激活）；
+        · 其它端点（tool/exec、callback 等——显式跨实例请求）：休眠 → 唤醒并等待就绪再转发；
+        · 独立实例（manual，自带端口）→ 409 指引直连其端口。"""
+        repo = request.match_info["repo"]
+        if repo not in self.repos:
+            self.scan()
+        if repo not in self.repos:
+            return web.json_response({"error": f"未知 repo：{repo}", "hub": True}, status=404)
+        rest = (request.match_info.get("rest") or "").lstrip("/")
+        h = self.instances.get(repo)
+        if h is not None and h.mode == "manual":
+            return web.json_response(
+                {"error": f"「{repo}」是独立实例（非 hub 子进程）——请直连它自己的端口："
+                          + (f"http://{request.host.split(':')[0]}:{h.port}" if h.port else "（端口未知）"),
+                  "hub": True, "port": h.port}, status=409)
+        if h is None or not h.online:
+            if rest == "status":
+                return web.json_response(self._offline_status(repo))
+            h = await self._wake_instance(repo)
+            if h is None or not h.online:
+                return web.json_response(
+                    {"error": "实例休眠，已触发唤醒但尚未就绪（冷启约 30s~5min）——稍后重试",
+                     "hub": True, "waking": True}, status=503)
+        qs = request.query_string
+        path = f"/api/{rest}" + (f"?{qs}" if qs else "")
+        # tool/exec 对齐远端 EXEC_TIMEOUT(180s)；其余沿用 90s
+        return await self._bridge_http(h, request, path=path,
+                                       timeout=190 if rest.startswith("tool/exec") else 90)
 
     async def api_hub_plugins(self, request: web.Request):
         import plugins as _plugins
@@ -1527,6 +1634,10 @@ def create_app(hub: InstanceHub) -> web.Application:
     app.router.add_get("/manifest.json", hub.manifest_route)
     # hub 代服务实例页面：/<repo>/ 与 /<repo>/<path>（放在 /api/* 之后，避免吞路由）
     app.router.add_get("/{repo}/", hub.instance_asset)
+    # 实例的可寻址 API 面（须先于 /{repo}/{path} 通配注册）：/<repo>/api/* 桥转发（远端
+    # remote_connect 以 http://host:9100/<repo> 为 base 即可连 hub 桥里的实例）、/<repo>/ws 远端消息通道
+    app.router.add_route("*", "/{repo}/api/{rest:.*}", hub.api_repo_bridge)
+    app.router.add_get("/{repo}/ws", hub.ws_page)
     app.router.add_get("/{repo}/{path:.*}", hub.instance_asset)
     # 其它 /api/*：501 提示（P1 桥接待办）
     app.router.add_get("/api/{rest:.*}", hub.api_fallback)

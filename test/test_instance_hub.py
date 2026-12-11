@@ -843,3 +843,76 @@ def test_discovery_manual_instance(env, tmp_path, monkeypatch):
             httpd.server_close()
         except Exception:
             pass
+
+def test_hub_remote_surface(env):
+    """实例的可寻址 API 面（用户实锤 2026-12-12：hub 桥里的实例连不上——独立实例
+    remote_connect 填 http://127.0.0.1:9100/<repo> → /api/status 落静态路由 404）：
+    ① 休眠：/<repo>/api/status → ready=False/hub/offline 且**不拉起**（看板轮询不算消息激活）
+    ② 未知 repo → 404
+    ③ 显式端点（tool/exec）→ 唤醒并转发（mock echo 回路径/方法）
+    ④ 在线后 status 走桥
+    ⑤ /<repo>/ws 远端别名：ping→pong，握手精简（无会话列表帧）"""
+    import urllib.request
+    import urllib.error
+    hub, srv = env["hub"], env["srv"]
+    base = f"http://127.0.0.1:{srv.port}"
+    repo = env["key1"]
+
+    def call(path, body=b"{}", timeout=200):
+        req = urllib.request.Request(base + path, data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout)
+            st, raw = r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            st, raw = e.code, e.read().decode("utf-8", "replace")
+        try:
+            return st, json.loads(raw)
+        except Exception:
+            return st, {"raw": raw[:120]}
+
+    # ① 休眠 status：hub 合成，不唤醒
+    st, d = call(f"/{repo}/api/status")
+    assert st == 200 and d["ready"] is False and d["hub"] and d["offline"], d
+    h = hub.instances.get(repo)
+    assert h is None or (h.proc is None and not h.online), "状态探测把实例拉起来了"
+
+    # ② 未知 repo
+    st, d = call("/no-such-repo/api/status")
+    assert st == 404
+
+    # ③ 显式端点 → 唤醒 + 转发
+    st, d = call(f"/{repo}/api/tool/exec?x=1",
+                 body=json.dumps({"name": "echo", "arguments": {}}).encode())
+    assert st == 200, d
+    assert d["echo_path"] == "/api/tool/exec?x=1" and d["echo_method"] == "POST", d
+    assert hub.instances[repo].online
+
+    # ④ 在线后 status 走桥（mock echo）
+    st, d = call(f"/{repo}/api/status")
+    assert st == 200 and d["echo_path"] == "/api/status", d
+
+    # ⑤ 远端 WS 别名
+    async def scenario():
+        ws = await aiohttp.ClientSession().ws_connect(
+            f"ws://127.0.0.1:{srv.port}/{repo}/ws", heartbeat=15)
+        try:
+            m = await ws.receive(timeout=5)
+            first = json.loads(m.data)
+            assert first.get("type") == "system" and first.get("remote") is True, first
+            await ws.send_json({"action": "ping"})
+            for _ in range(6):
+                m = await ws.receive(timeout=5)
+                if m.type != WSMsgType.TEXT:
+                    continue
+                dd = json.loads(m.data)
+                assert dd.get("type") != "sessions", "远端握手不应发会话列表（精简握手）"
+                if dd.get("type") == "pong":
+                    break
+            else:
+                raise AssertionError("远端别名 ping 未回 pong")
+        finally:
+            await ws.close()
+    srv.submit(scenario(), timeout=30)
+
+    srv.submit(hub.stop_instance(repo), timeout=15)

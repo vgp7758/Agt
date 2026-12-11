@@ -243,6 +243,13 @@ async def market_page():
     return HTMLResponse(_serve_html("market.html"))
 
 
+@app.get("/wiki")
+async def wiki_viewer_page():
+    """Wiki 文档阅读页（wiki-viewer 插件的 UI 宿主）：快捷目录 + Markdown 渲染 + 页内链接跳转。
+    数据由插件后端的 POST /api/wiki/tree、/api/wiki/page 提供（只读、路径越界拒绝）。"""
+    return HTMLResponse(_serve_html("wiki.html"))
+
+
 @app.get("/icons/{name}")
 async def serve_icon(name: str):
     """站点图标（favicon / logo）—— 仅允许 static/icons/ 下的文件。"""

@@ -1,0 +1,6 @@
+name: wiki-viewer
+version: 1.0.0
+description: Wiki 文档阅读器——dock 📖 按钮打开独立 wiki 页：快捷目录（分组+搜索）+ Markdown 渲染 + 页内链接跳转
+backend: backend.py
+frontend: frontend.js
+exposed_to_llm: false

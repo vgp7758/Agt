@@ -445,9 +445,78 @@ hub 侧配套（commit 103f025）：页面 WS 收到 `{"action":"ping"}` 由 **h
 
 即：dock = `[新工作区 ↗（弹框选目录）] + [→ 选中 repo 徽标] + [消息输入] + [发送]`，无下拉。
 
+## 后记十三：卡片 answer +N 徽标——状态点与 offline 文字信息重复，改为增量轮数（2026-12-12，用户提案，commit 3585d38）
+
+用户裁定：卡片状态点（灰/橙/绿）与旁边「offline/online」文字表达同一件事——重复。文字位改为**有信息量的数字**：距上次选中该卡片以来新增的 answer 轮数；切换选中即清零，右侧预览直接加载到新回答。
+
+### turns 数据源三件套（src/instance_hub.py + src/chat.py）
+
+| 环节 | 实现 |
+|---|---|
+| hello 初值 | 实例 ws hello 帧新增 `turns` 字段（`src/chat.py`：`len(getattr(agent.session, "turns", None) or [])`——**双重 getattr 容错**，mock/无 session 实例不炸） |
+| 运行期增量 | 桥收 `event` 帧时，`ev.get("event")=="turn_end" or ev.get("type")=="turn_end"` → `h.turns += 1`（answer 之外的 turn_end 每轮恰一次） |
+| 持久化 | `InstanceHandle.turns: int = 0` 落 `state.json`——**离线也有数**，离线卡片照样能显示积压 |
+
+### API 与前端
+
+- `/api/hub` 实例条目两条路（在线句柄 update / state.json 读取）都带 `turns`
+- 前端（`src/static/hub.html`）：`SEEN`（localStorage `hub_seen`）= `{repo: 上次选中时的 turns}`；徽标 `N = max(0, 当前 turns - seen)`，橙色 `answer +N` 胶囊
+- **首次见到的 repo 不标**（`seen == null`，无基线视为已看过）
+- `selectRepo` 切换时记 `SEEN[repo] = it.turns` 并持久化——徽标清零
+
+### 实测
+
+把 comfy 的 seen 基线手工设为 `turns-3` → 卡片显示 `answer +3` → 点击后徽标消失、seen 更新 ✓。hub 需重启加载新代码；hub.html 刷新即生效。
+
 ## 相关页面
 
 - architecture/multi-instance.md（remote_* 跨机组网——hub 只管本机子进程，跨机仍走 remote）
 - architecture/overview.md（系统总览）
 - 统一看板 dashboard（architecture/multi-instance.md「统一看板」节）——管理面另一形态，端口冲突见 P1-5
+
+## 后记十四：独立启动实例自动发现——hub discovery 文件 + /api/status 探活收编（2026-12-12，用户插话）
+
+用户插话需求：独立启动的 agt-web 实例（不走 hub 拉起）在 hub 看板不可见——收编进卡片。
+
+### 发现文件机制
+
+- `agt-web` 启动写 `<AGT_HOME>/hub/discovery/<repo>.json`（含 pid/port），退出时删除
+- hub 每次 `scan` 读发现文件 → pid 探活 → 收编为「独立实例」句柄（`mode='manual'`，与手工 HTTP 登记同款形态）
+
+### /api/status 探活（5s 缓存）
+
+收编后调实例自身 `/api/status`（5s 缓存、并发请求不卡 event loop）拿在线态/模型/轮数/忙闲/内存。卡片显示：🟢 + `模型 · 忙` + `（独立实例 :9000）` + turns（+N 徽标同样生效）。
+
+### 行为矩阵
+
+| 动作 | 行为 |
+|---|---|
+| 打开实例页面 | 直连它自己的端口（`http://localhost:<port>/`）；`/<repo>/` 路由 302 直跳 |
+| 底部发消息 | 转发到它的 `/api/callback`（带 token，见 [外部事件注入](../features/external-injection.md)）——**不另拉子进程**（避免抢会话存档） |
+| 启停按钮 | 禁用（title 说明：独立实例不归 hub 管） |
+
+### 验证（2026-12-12）
+
+- 给 9000（跑旧代码不会自写发现文件）手工写一条 → hub 3s 内收编：`online=True mode=manual port=9000 turns=2633 busy=True mem=642MB` ✓
+- 冒烟套件 12→14 全绿：新增 `test_discovery_manual_instance` 五场景
+- 其余独立实例（20048/8000/9013…）**重启后自动出现**，无需手工干预
+
+## 后记十五：WS 半开死区再加固——事件帧独立计时 + 90s HTTP 对账（2026-12-12，用户实锤「断线不显示 + emit 收不到」持续）
+
+用户实锤：「没显示断线 + emit 收不到」的半开连接死区症状仍存在。**后记八看门狗的盲区**：pong 也算「帧」——页面↔hub 心跳活着但 hub↔实例桥/sink 黑洞时，收发看门狗永不触发。
+
+### 三层再加固（src/static/hub.html，随 commit 3585d38）
+
+1. **send 异常立即重连**：ws.send 抛异常（TCP 栈报死）此前被静默吞——现在立即换连接
+2. **事件帧独立计时**：只有 pong/`_ping` 之外的帧才更新 `_wsLastEvent`——「心跳活着但事件链死」由本层负责
+3. **90s 无事件帧 → HTTP `/api/status` 对账**（30s 节流）：
+   - 后端说在忙而页面 90s 没事件 = 事件链死 → 换连接
+   - 后端空闲而页面仍 busy = stuck busy → 换连接并复位 busy
+   - HTTP 不通（实例离线）→ 不动（离线是正常态，不该触发重连风暴）
+
+### 注意事项与教训
+
+- **用户须 Ctrl+F5 硬刷新实例页**：旧 JS 缓存跑的是旧看门狗逻辑，不刷新加固不生效（上一版看门狗昨天验证是活的——`watch_id=1`、`lastMsg_age=5.8s`——但更早缓存页面不会有）
+- `stTxt` 未定义引用靠人读代码抓到——`node --check` 只查语法不查引用（老坑复发，二次确认）
+- hub 当日已重启加载新代码；前端刷新即生效
 

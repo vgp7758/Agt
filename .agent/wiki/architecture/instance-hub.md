@@ -327,6 +327,32 @@ hub 侧配套（commit 103f025）：页面 WS 收到 `{"action":"ping"}` 由 **h
 
 验证：生产 hub 实测页面 ws 发 ping → 5s 内收 pong；冒烟新增 `test_hub_page_ping_pong`（离线态页面 ws），全绿 10/10。另确认桥循环（hub↔实例）本有 except + 5s 重连，健壮——盲区只在浏览器↔hub/服务端这一段。
 
+## 后记九：实例页子路由 404——页面别名路由 + window.open 自动加前缀（2026-12-11，用户实锤 /settings 404，commit 6188de5）
+
+用户点实例页 dock 的「⚙设置」等按钮 → 打开 `http://localhost:9100/settings` → **全部 404**。
+
+### 根因
+
+实例页 dock 按钮全部 `window.open('/settings')` 这类**根绝对路径**——直连形态打到实例自己的服务没问题；hub 形态域名是 hub 端口（如 9100），hub 没有 `/settings` 路由 → 落进 `/{repo}/` 通配 → 按 repo 名解析失败 → 404。所有子页面（settings/editor/agents/stats/market/memory/wiki/wfdebug）同病。
+
+### 修复（三层，前端页面零改动）
+
+| 层 | 内容 |
+|---|---|
+| ① 页面别名路由 | `instance_asset` 加 `_PAGE_ALIASES`（与 server.py 根路由一一对应）：`/<repo>/settings\|editor\|stats\|market\|memory\|wiki\|agents\|wfdebug\|wf/monitor\|rag` → 对应 src/static 页面；`agents/<id>` → index.html（与 server.py `/agents/{agent_id}` 同语义：刷新后落在对应子 Agent 视图） |
+| ② window.open 补丁 | `_serve_html_transform`（hub 代服务注入时）monkey-patch `window.open`：根绝对路径且非 hub 自有前缀（api/plugins-assets/i18n/icons/static）→ 自动加 `/<repo>` 前缀（`window.__AGT_ROOT__`）；`href="/"` 回主页链接同改。index、全部子页面、插件脚本统一治愈。子页面 `fetch('/api/...')` 不经 open，靠后记六的 Referer 桥转发，本来就已通 |
+| ③ 杂项 | index.html 的 `/agents/<id>` 交互目标正则 `^/agents/` 放宽为兼容 hub 前缀；wf_monitor 页内三处根路径（monitor/wfdebug 跳转）改相对路径 |
+
+### 验证
+
+- 8 个别名页（settings/agents/worker/wf/monitor/market/stats/memory/editor/wiki）全 200 + hub 标记 + open 补丁注入；
+- playwright 真页面：`/E--Programs-comfy/` 点 ⚙ 设置 → 新页签 `/E--Programs-comfy/settings`，标题「设置 · Agt」，页内 API 正常；
+- 冒烟 12/12（新增 `test_hub_static_pages`）。
+
+### 顺带发现：hub 重启连带杀掉它拉起的实例
+
+`stop_service` 是进程树杀——hub 重启时把 comfy 实例陪着带走，hub 重启后实例卡显示 offline。非 bug：重新点开/发消息即自动唤醒（实测 24s 上线）。「hub 重启后自动重新收编存活实例进程」列为待裁定项。
+
 ## 相关页面
 
 - architecture/multi-instance.md（remote_* 跨机组网——hub 只管本机子进程，跨机仍走 remote）

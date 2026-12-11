@@ -947,6 +947,53 @@ class InstanceHub:
         repo = request.match_info["repo"]
         return web.json_response(await self.stop_instance(repo))
 
+    async def api_repo_create(self, request: web.Request):
+        """POST {workspace: "D:\\path\\to\\dir"} —— 指定工作目录即开新实例页（用户提案
+        2026-12-11：比"选已有 repo 激活"更需要的是"任意目录开新会话"）。目录不存在
+        自动创建 → 建 repo 目录 + _origin.txt 写路径真值（decode 不靠盘符启发式——
+        路径含字面 '-' 时启发式会还原错）→ scan 收编 → 返回 /<repo>/ 页面 URL。
+        幂等：已是已知 repo 直接返回。发送提示词的"拉起+首轮"链路复用实例页现成的
+        离线激活（send_message → start_instance(cwd=workspace) → 桥注入）。"""
+        try:
+            d = await request.json()
+        except Exception:
+            return web.json_response({"error": "body 需 JSON"}, status=400)
+        raw = str(d.get("workspace") or "").strip().strip('"')
+        if not raw:
+            return web.json_response({"error": "缺 workspace"}, status=400)
+        try:
+            ws = Path(raw).expanduser().resolve()
+        except OSError as e:
+            return web.json_response({"error": f"路径无效：{e}"}, status=400)
+        if not ws.is_absolute():
+            return web.json_response({"error": "需绝对路径（如 D:\\path\\to\\dir）"}, status=400)
+        if ws == Path(ws.anchor):
+            return web.json_response({"error": "不能是盘根目录"}, status=400)
+        created = not ws.exists()
+        if created:
+            try:
+                ws.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                return web.json_response({"error": f"目录创建失败：{e}"}, status=400)
+        elif not ws.is_dir():
+            return web.json_response({"error": "该路径是文件不是目录"}, status=400)
+        repo = encode_workspace(ws)
+        rd = self.root / repo
+        try:
+            rd.mkdir(parents=True, exist_ok=True)
+            origin = rd / "_origin.txt"
+            want = str(ws)
+            if not (origin.exists() and origin.read_text(encoding="utf-8").strip() == want):
+                origin.write_text(want + "\n", encoding="utf-8")
+        except OSError as e:
+            return web.json_response({"error": f"注册目录写入失败：{e}"}, status=500)
+        self.scan()
+        info = self.repos.get(repo)
+        if info is None or info.workspace is None:
+            return web.json_response({"error": "scan 后仍不可见（解码异常）"}, status=500)
+        return web.json_response({"ok": True, "repo": repo, "workspace": str(ws),
+                                  "url": f"/{repo}/", "created": created})
+
     async def api_instance_message(self, request: web.Request):
         repo = request.match_info["repo"]
         try:
@@ -1235,6 +1282,7 @@ def create_app(hub: InstanceHub) -> web.Application:
     app.router.add_post("/api/instances/{repo}/start", hub.api_instance_start)
     app.router.add_post("/api/instances/{repo}/stop", hub.api_instance_stop)
     app.router.add_post("/api/instances/{repo}/message", hub.api_instance_message)
+    app.router.add_post("/api/repo_create", hub.api_repo_create)
     app.router.add_post("/api/instances/{repo}/register", hub.api_instance_register)
     app.router.add_get("/api/history", hub.api_history)
     app.router.add_get("/api/sessions", hub.api_sessions)

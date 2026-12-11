@@ -47,6 +47,12 @@
   #sendbar{position:fixed;left:0;right:0;bottom:0;background:#131a2a;border-top:1px solid var(--line);padding:10px 22px;display:none;gap:8px;align-items:center;z-index:40}
   #sendbar.show{display:flex}
   #sendText{flex:1;background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+  #newWs{flex:2.2;background:#0d1322;color:var(--txt);border:1px solid #2d5a8a;border-radius:6px;padding:8px 10px}
+  #newWsBtn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 14px;cursor:pointer}
+  #newWsBtn:hover{background:#1d4ed8}
+  #newWsBtn:disabled{opacity:.5;cursor:wait}
+  #sendbar2{position:fixed;left:0;right:0;bottom:52px;background:#131a2a;border-top:1px solid var(--line);padding:8px 22px;display:none;gap:8px;align-items:center;z-index:40}
+  #sendbar2.show{display:flex}
   #sendRepo{background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px}
 </style>
 </head>
@@ -67,7 +73,13 @@
 </div>
 
 <div id="sendbar" class="show">
-  <span class="kv">激活发消息 →</span>
+  <span class="kv">新建工作区 →</span>
+  <input id="newWs" placeholder="D:\path\to\新项目（目录不存在将自动创建）——回车打开实例页，发送提示词即在该 workspace 拉起会话" />
+  <button id="newWsBtn">打开页面 ↗</button>
+</div>
+
+<div id="sendbar2" class="show">
+  <span class="kv">激活已有 →</span>
   <select id="sendRepo"></select>
   <input id="sendText" placeholder="给选中 repo 的实例发消息（离线将自动唤醒，轻仓库约 30s、重仓库冷装配可达 2-5 分钟）…" />
   <button id="sendBtn">发送并唤醒</button>
@@ -197,6 +209,28 @@ $('#sendBtn').onclick = async ()=>{
   $('#sendBtn').disabled = false; refresh();
 };
 $('#sendText').addEventListener('keydown', e=>{ if(e.key==='Enter') $('#sendBtn').click(); });
+
+/* ---------- 新建工作区（用户提案 2026-12-11：任意目录即开新会话页） ---------- */
+async function createWs(){
+  const p = $('#newWs').value.trim();
+  if(!p) return;
+  const btn = $('#newWsBtn'); btn.disabled = true;
+  try{
+    const r = await fetch('/api/repo_create', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({workspace:p})});
+    const d = await r.json();
+    if(d.ok){
+      $('#newWs').value = '';
+      window.open(d.url, '_blank');
+      refresh();
+    }else{
+      alert('❌ ' + (d.error || ('创建失败 HTTP ' + r.status)));
+    }
+  }catch(e){ alert('❌ ' + e); }
+  finally{ btn.disabled = false; }
+}
+$('#newWsBtn').addEventListener('click', createWs);
+$('#newWs').addEventListener('keydown', e=>{ if(e.key==='Enter') createWs(); });
 
 refresh(); setInterval(refresh, 3000);
 </script>

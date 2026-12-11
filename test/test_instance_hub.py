@@ -672,3 +672,58 @@ def test_hub_static_pages(env, monkeypatch):
     # ④ index.html 的 agents 正则兼容 hub 前缀（/(?:^|/)agents/([^/]+)/?$）
     t = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8")
     assert "(?:^|\\/)agents" in t, "index.html 正则未兼容 hub 前缀"
+
+def test_hub_repo_create(env, tmp_path):
+    """指定工作目录即开新实例页（用户提案 2026-12-11）：POST /api/repo_create——
+    目录不存在自动创建 → repo 目录 + _origin.txt 真值 → scan 收编 → 返回 /<repo>/；
+    幂等；盘根/空 body/文件路径 → 400。发送提示词的拉起+首轮复用实例页现成
+    离线激活链（send_message → start_instance(cwd=workspace) → 桥注入）。"""
+    import urllib.request
+    import urllib.error
+    hub, srv = env["hub"], env["srv"]
+    base = f"http://127.0.0.1:{srv.port}"
+
+    def create(ws):
+        req = urllib.request.Request(base + "/api/repo_create", method="POST",
+                                     data=json.dumps({"workspace": ws}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            return urllib.request.urlopen(req, timeout=10)
+        except urllib.error.HTTPError as e:
+            return e
+
+    # ① 含字面 '-' 的新目录（自动创建）——decode 启发式会把 'a-b' 还原成 'a\\b'，
+    #   _origin.txt 真值修正它（这正是 origin 机制的价值）
+    ws = tmp_path / "hyphen-dir"
+    with create(str(ws)) as r:
+        assert r.status == 200
+        d = json.loads(r.read())
+    assert d["ok"] and d["created"] is True and d["repo"] == ih.encode_workspace(ws)
+    assert d["url"] == f"/{d['repo']}/"
+    assert ws.is_dir(), "目录未自动创建"
+    origin = (hub.root / d["repo"] / "_origin.txt").read_text(encoding="utf-8").strip()
+    assert origin.lower() == str(ws.resolve()).lower()
+    hub.scan()
+    info = hub.repos.get(d["repo"])
+    assert info is not None and info.workspace is not None
+    assert Path(info.workspace).resolve() == ws.resolve(), "decode 未用 _origin.txt 真值"
+
+    # ② 幂等：同一 workspace 再调 → 同 repo、created=False
+    with create(str(ws)) as r:
+        d2 = json.loads(r.read())
+    assert d2["repo"] == d["repo"] and d2["created"] is False
+
+    # ③ 盘根 → 400；文件路径 → 400；非 JSON body → 400
+    with create(str(Path(tmp_path.anchor))) as r:
+        assert r.status == 400
+    afile = tmp_path / "f.txt"
+    afile.write_text("x", encoding="utf-8")
+    with create(str(afile)) as r:
+        assert r.status == 400
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            base + "/api/repo_create", method="POST", data=b"not-json",
+            headers={"Content-Type": "application/json"}), timeout=8)
+        raise AssertionError("非 JSON body 未 400")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400

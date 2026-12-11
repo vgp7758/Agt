@@ -138,8 +138,20 @@ repo 实例子进程列表卡（状态灯 online/进程在/离线 + pid + 内存
   激活链死锁；③ `__AGT_HUB__` 注入 `</body>` 前晚于主脚本执行 → 探测永远 null（改注入
   `</head>` 前）。
 
+## 后记：验收复核独立闭环（2026-12-11，主 Agent 复核，commit 45571ef 已推送）
+
+worker 交付后主 Agent 独立复核四项全过，本轮收官：
+
+- **提交核验**：`45571ef`（7 文件 +2072 行），`origin/main = HEAD = 45571ef`——已推送；`git show --stat` 确认 server.py 只含本施工 2 个 hunk（+21，transport 抽离），工作区并行流改动（38 文件）零卷入、原样保留。
+- **冒烟独立复跑**：`pytest test/test_instance_hub.py` → **6 passed**（注意：直跑脚本 `python test/test_instance_hub.py` 无输出是脚本式测试的缓冲怪癖，验收一律以 pytest 口径为准）。
+- **⚠️ 真实 LLM 链路未验**：冒烟⑥用 mock agent 验证桥循环；`chat.py --hub` 真装配（真 LLM 激活一轮）尚未实测——用户验收时建议挑一个 repo 走一遍管理页激活链。
+- **repos 目录膨胀（数据治理，非代码问题）**：真实 repos 根已积累 **401 个目录**（大量 pytest/explore 临时 workspace 残留），管理页卡片爆炸——建议清理 `~/.agt/repos`（清理前先列清单过目）。
+- 端口 9100 冲突实锤：本机 9100 已被占用（dashboard 或其他进程），共存需 `agt hub --port` 错开——与 P1-5 同源，本期互斥探测未做。
+
+
 ## 相关页面
 
 - architecture/multi-instance.md（remote_* 跨机组网——hub 只管本机子进程，跨机仍走 remote）
 - architecture/overview.md（系统总览）
 - 统一看板 dashboard（architecture/multi-instance.md「统一看板」节）——管理面另一形态，端口冲突见 P1-5
+

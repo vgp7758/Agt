@@ -1024,6 +1024,12 @@ def hub_main(hub_url: str):
     由 hub subprocess 拉起（cwd=workspace，--workspace 已在模块顶部早期 chdir）。"""
     import asyncio as _asio
     _ensure_utf8_stdout()
+    # server 必须在 build_agent 之前 import 钉住 sys.modules：插件后端加载时可能
+    # sys.path.insert(0, workspace 根)（如 SY_Keys 的 steamkey——为 import 项目模块），
+    # workspace 恰有与引擎同名模块（server.py 等）时，晚 import 会命中影子副本——
+    # 2026-12-11 实锤：hub 实例 AttributeError: module 'server' has no attribute
+    # 'set_bridge_sink' 启动即崩。web 模式天然免疫（server 在 build_agent 前 import），hub 对齐。
+    import server as _srv
     # ---- 同步装配段（与 web_main 同款，唯独不 start_server / 不开浏览器 / 不跑渲染环）----
     mcp_mgr = MCPManager()
     mcp_mgr.connect_from_config(str(WORKSPACE / ".mcp.json"))
@@ -1040,7 +1046,7 @@ def hub_main(hub_url: str):
     registry = build_default_registry()
     state: dict = {"busy": False, "started": 0.0, "desc": "", "kind": None}
     # server 注入态（与 start_server 相同的全局）：_handle_user_input 复用它们
-    import server as _srv
+    # （_srv 已在函数顶部 import——为何必须先于 build_agent 见顶部注释）
     _srv._agent = agent
     _srv._work_q = work_q
     _srv._mcp_mgr = mcp_mgr

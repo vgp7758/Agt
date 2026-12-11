@@ -1030,6 +1030,11 @@ def hub_main(hub_url: str):
     # 2026-12-11 实锤：hub 实例 AttributeError: module 'server' has no attribute
     # 'set_bridge_sink' 启动即崩。web 模式天然免疫（server 在 build_agent 前 import），hub 对齐。
     import server as _srv
+    # 自动恢复最近活跃 session（对齐 web --resume 行为；用户实锤 2026-12-11：hub 拉起
+    # 实例不 resume → session 无名 → _history_event 回退 "(当前会话)" 当标题）。
+    # hub 离线 reader 也按「最近 session」渲染历史——上线后实例侧名字必须对齐，
+    # 否则页面离线看是有名会话、实例一 online 标题就变 "(当前会话)"。
+    _apply_resume_arg(["--resume"], WORKSPACE)
     # ---- 同步装配段（与 web_main 同款，唯独不 start_server / 不开浏览器 / 不跑渲染环）----
     mcp_mgr = MCPManager()
     mcp_mgr.connect_from_config(str(WORKSPACE / ".mcp.json"))
@@ -1059,6 +1064,10 @@ def hub_main(hub_url: str):
     # worker 线程：串行消费 work_q 跑 agent.run
     worker = threading.Thread(target=_worker, args=(agent, work_q, registry, state), daemon=True)
     worker.start()
+    # /resume 恢复（web_main 同款位序）：消费 _apply_resume_arg 设的 AGT_RESTART_SESSION。
+    # 此刻桥未连、广播会被 sink 丢弃（holder q=None）——无碍：页面连上 hub 后经
+    # current_history rpc 拉历史，届时 session 已恢复、名字正确。
+    _recover_restart_env(agent, work_q, registry, state)
 
     # ---- 桥接段（asyncio：注册 WS + 事件上行 + rpc 下行）----
     holder = {"q": None}          # 当前连接的出站事件队列（重连换新的；断连期事件丢弃——hub 侧同步标 offline）

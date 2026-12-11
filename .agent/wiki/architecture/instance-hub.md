@@ -149,6 +149,33 @@ worker 交付后主 Agent 独立复核四项全过，本轮收官：
 - 端口 9100 冲突实锤：本机 9100 已被占用（dashboard 或其他进程），共存需 `agt hub --port` 错开——与 P1-5 同源，本期互斥探测未做。
 
 
+## 后记二：管理页两实锤修复——实例卡按最后活跃倒序 + 离线态模型下拉框全局兜底（2026-12-11，用户实锤，commit 704d869）
+
+纯 hub 后端改动（`src/instance_hub.py` +20/-2），前端零改动；需**重启 hub 进程**生效。
+
+### ① 实例卡排序：repo 名字母序 → 最后活跃倒序
+
+- **根因**：`list_status()` 原按 `sorted(self.repos)` 字母序——管理页卡片与底部激活条的 repo 下拉顺序与活跃度无关。
+- **修法**：改按 `-(last_active or 0.0)` 倒序，同级按 repo 名稳定（从未活跃的垫底）：
+  ```python
+  sorted((self.status(r) for r in self.repos),
+         key=lambda d: (-(d.get("last_active") or 0.0), d.get("repo", "")))
+  ```
+- 两处消费面自动跟随（同一 `list_status` 单源）。
+
+### ② 模型下拉框恒空：离线握手不带 models
+
+- **根因**：hub 代发的 system 消息只在**实例在线**（有 hello）时带 `models`；离线浏览（hub 形态主场景之一）只发一行 text——前端 `case 'system'` 无 `m.models` 可渲染，`#modelSel` 恒空。
+- **修法**：新增 `_models_view_sync()`——models 是 `~/.agt/models.json` 的 **AGT_HOME 全局配置**（不随 repo 变），hub 进程可直读（实测 18 个模型）：
+  - 离线握手：text + `models` 兜底填充（`current_model` 留空不预选——实例唤醒后 hello 会带真实当前模型）；
+  - 在线握手：`hello.models` 为空时也回退同一来源（`h.hello.get("models") or _models_view_sync()`）。
+- 离线选模型仅为预选，发消息唤醒实例后即真实生效。
+
+### 验证
+
+- `test_instance_hub` 冒烟 6/6（改后重跑）；排序逻辑单测：活跃 999s / 100s / 从未活跃三 repo → `['repo-c', 'repo-a', 'repo-b']` ✅。
+- 提交只含 `src/instance_hub.py`——工作区并行流 38 文件零卷入。
+
 ## 相关页面
 
 - architecture/multi-instance.md（remote_* 跨机组网——hub 只管本机子进程，跨机仍走 remote）

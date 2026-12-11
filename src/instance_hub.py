@@ -83,7 +83,10 @@ if str(_SRC_DIR) not in sys.path:
 DEFAULT_PORT = 9100
 _HIST_INITIAL = 60          # 与 server.py _HIST_INITIAL 对齐（历史初始渲染硬上限）
 _HIST_LRU_MAX = 3           # 离线历史小 LRU（~3 session）
-_START_TIMEOUT = 120        # 等 hello 注册超时（冷装配最坏 ~60s，留余量）
+_START_TIMEOUT = 600        # 等 hello 注册总超时（用户实锤 2026-12-11：comfy 重冷装配 ~2min——
+                            # 7 MCP(npx/OAuth) + 13k 步会话 + 48 子 Agent + 收藏服务拉起——旧 120s
+                            # 一刀切把「装配已完成、hello 在途」的实例 terminate 了。进程活着=装配慢
+                            # 不是卡死，给足 600s；进程死亡由轮询 <1s 提前检出，不会白等）
 _STOP_GRACE = 3             # shutdown 后等优雅退出的秒数
 STATIC_DIR = _SRC_DIR / "static"
 
@@ -487,7 +490,9 @@ class InstanceHub:
             return [str(c).format(hub_ws=f"{self._hub_url}/ws/instance/{repo}",
                                   workspace=str(workspace)) for c in self._spawn_cmd]
         chat_py = _SRC_DIR / "chat.py"
-        return [sys.executable, str(chat_py),
+        # -u 无缓冲（取证教训 2026-12-11：实例 stdout 块缓冲，被 terminate 时全部 print
+        # 丢失——死因无从查起；日志文件里只剩 npx stderr 与 logging 行）
+        return [sys.executable, "-u", str(chat_py),
                 "--hub", f"{self._hub_url}/ws/instance/{repo}",
                 "--workspace", str(workspace)]
 
@@ -542,13 +547,31 @@ class InstanceHub:
         self._save_state()
         self._watch_exit(repo, h)
         print(f"[hub] ▶ 拉起 {repo}（pid {h.pid}）：{' '.join(cmd[:2])} …")
-        try:
-            await asyncio.wait_for(h.ready.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
+        # 轮询等待（取代单次 wait_for；用户实锤 2026-12-11 comfy 实例在 120s 超时被杀）：
+        # ① 进程装配中死亡 → <1s 提前报错（_watch_exit 会 detach + 通知页面，这里不重复清理）；
+        # ② 进程活着未注册 = 装配慢（MCP npx/OAuth、大会话、子 Agent 恢复）→ 等到总超时；
+        # ③ 总超时 → 往实例日志写取证注记再 terminate（下次死因自明）。
+        log_path = log_dir / f"{repo}.log"
+        t0 = time.time()
+        while not h.ready.is_set():
+            if h.proc is not None and h.proc.returncode is not None:
+                raise RuntimeError(f"实例进程装配中退出（rc={h.proc.returncode}）——详见日志 {log_path}")
+            if time.time() - t0 >= timeout:
+                break
+            await asyncio.sleep(0.5)
+        if not h.ready.is_set():
+            note = (f"\n[hub] ⏹ 启动等待 {int(time.time() - t0)}s 超时仍未注册 hello——hub 终止进程。"
+                    f"若上方装配日志显示仍在进行（MCP/会话/子 Agent），多为重仓库冷装配慢，可重试\n")
+            try:
+                if log_fh not in (None, subprocess.DEVNULL):
+                    log_fh.write(note.encode("utf-8"))
+                    log_fh.flush()
+            except Exception:
+                pass
             await self._kill_handle(h)
             self.instances.pop(repo, None)
             self._save_state()
-            raise RuntimeError(f"实例 {timeout}s 内未完成注册（见 {log_dir / (repo + '.log')}）")
+            raise RuntimeError(f"实例 {timeout}s 内未完成注册（见 {log_path}）")
         return h
 
     def _watch_exit(self, repo: str, h: InstanceHandle):
@@ -1076,6 +1099,12 @@ def build_hub(port: int = DEFAULT_PORT, host: str = "0.0.0.0", **kw) -> Instance
 def run_cli(argv: list) -> int:
     """agt hub [--port 9100] [--host 0.0.0.0]——常驻不自动退出（它管子进程生命周期）。"""
     import argparse
+    # stdout 行缓冲：[hub] ▶拉起/⏹退出/🔌断连 在 service/管道形态下实时落日志
+    # （取证教训 2026-12-11：块缓冲吞掉 hub 全部 print，comfy 实例死因一度无从查起）
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(prog="agt hub", description="实例 Hub（子进程无端口形态管理）")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--host", default="0.0.0.0")

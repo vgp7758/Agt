@@ -251,6 +251,31 @@ def test_start_stop_status(env):
         assert hub.status(repo)["managed"] is False
     srv.submit(scenario(), timeout=90)
 
+def test_start_early_death_detection(env, tmp_path):
+    """进程装配中死亡 → 轮询 <1s 级提前报错（不等满超时）。
+    教训 2026-12-11（comfy 实锤）：旧实现单次 wait_for(120s) 一刀切——重仓库冷装配
+    ~2min（7 MCP npx/OAuth + 13k 步会话 + 48 子 Agent）差几秒没赶上 hello 就被
+    terminate；且进程早死时也要白等满超时才报错。"""
+    hub, srv = env["hub"], env["srv"]
+    repo = env["key1"]
+    death_py = tmp_path / "death_instance.py"
+    death_py.write_text("import sys, time\ntime.sleep(1)\nsys.exit(3)\n", encoding="utf-8")
+    hub2 = ih.InstanceHub(repos_root=env["root"], state_path=tmp_path / "hub2" / "state.json",
+                          spawn_cmd=[sys.executable, str(death_py),
+                                     "--hub", "{hub_ws}", "--workspace", "{workspace}"])
+    hub2.scan()
+
+    async def scenario():
+        t0 = time.time()
+        with pytest.raises(RuntimeError) as ei:
+            await hub2.start_instance(repo, timeout=120)
+        dt = time.time() - t0
+        # 死亡脚本 1s 后退出——提前检出应在数秒内，绝不白等 120s
+        assert dt < 30, f"早死未提前检出（等了 {dt:.1f}s）"
+        assert "rc=3" in str(ei.value), f"报错应带退出码：{ei.value}"
+    srv.submit(scenario(), timeout=60)
+
+
 
 # ---------------- ③ 离线历史渲染 ----------------
 

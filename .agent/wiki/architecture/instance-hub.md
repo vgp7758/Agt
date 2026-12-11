@@ -85,12 +85,7 @@ agT 实例子进程（chat.py --hub …，headless：不绑 HTTP server，agent 
 
 ## hub 管理页（src/static/hub.html）
 
-repo 实例子进程列表卡（状态灯 online/进程在/离线 + pid + 内存(psutil) + 模型/版本 + 最近
-活跃）+ ▶启动/⏹停止按钮 + 🗂会话列表（`/api/sessions` 离线可读）+ 历史预览弹窗
-（`/api/history` 渲染轮次）+ 底部两行操作条——「新建工作区」置顶主入口（任意目录 →
-`POST /api/repo_create` → 新页签开实例页，见后记十）+「激活已有」（选 repo →
-`POST /api/instances/<id>/message`，离线自动唤醒）+ "打开实例页面 ↗"（`/<fixed-dir>/`）。
-3s 轮询刷新。
+repo 实例子进程列表卡（状态灯 online/进程在/离线 + pid + 内存(psutil) + 模型/版本 + 最近活跃）+ ▶启动/⏹停止按钮 + 🗂会话列表（`/api/sessions` 离线可读）+ 历史预览弹窗（`/api/history` 渲染轮次）+ **底部固定 dock**（`#dock` fixed，2026-12 布局重排见后记十一）——左大蓝按钮「新 工 作 区 ↗」（弹原生文件夹选择器 → 收编 → 新页签开实例页，见后记十/十一）+ 右侧发送栏（repo 下拉 + 消息输入 + 「发送并唤醒」离线自动唤醒 `POST /api/instances/<id>/message`）。3s 轮询刷新。
 
 ## CLI 入口
 
@@ -379,6 +374,32 @@ hub 侧配套（commit 103f025）：页面 WS 收到 `{"action":"ping"}` 由 **h
 4. 冒烟 13/13（新增 `test_hub_repo_create` 五场景：含字面 `-` 目录的 decode 真值 / 幂等 / 盘根 / 文件路径 / 非 JSON 400）。
 
 测试产物（临时 workspace + repo 注册目录）已清理。
+
+## 后记十一：新建工作区改原生文件夹选择器 + dock 布局重排（2026-12，用户给参照截图，commit 4d32741）
+
+用户给出参照布局截图（左大按钮 + 右发送栏），要求「参考这个布局」——后记十的「新建工作区」由**手填路径**升级为**系统原生文件夹选择对话框**。
+
+### 后端（src/instance_hub.py）
+
+- 新增 `POST /api/repo_pick`（`api_repo_pick`）：子进程拉起 tkinter `filedialog.askdirectory`（`sys.executable` + `CREATE_NO_WINDOW` 隐控制台、对话框正常上桌面）→ 选定目录复用 `_register_workspace` 收编并返回 `{ok, repo, url}`；**取消 → 静默不报错**；对话框起不动（如无桌面会话环境）→ 返回错误，前端降级手填路径兜底。
+- `_register_workspace(ws, created)` 抽公共：建 repo 目录 + `_origin.txt` 路径真值 → `scan()` 收编 → 返回 `(结果 dict, HTTP 状态码)`；已是已知 repo 幂等返回同 repo。`api_repo_create`（手填路径，`_validate_ws` 校验：绝对路径/非盘根/可解析）与 `api_repo_pick` 共享同一入口。
+
+### 前端（src/static/hub.html）
+
+- 旧两行 sendbar/sendbar2 撤除，改**单一底部 dock**：`#dock`（fixed bottom）内左 `#newWsBtn` 大蓝按钮「新 工 作 区 ↗」+ 右发送栏（`#sendRepo` repo 下拉 + `#sendText` + `#sendBtn` 发送并唤醒）。
+- 点「新工作区」→ 先打 `/api/repo_pick` 弹框选目录 → 成功则 `window.open` 新页签 `/<repo>/` + 刷新列表；失败（取消/起不动）→ 退回手填路径输入兜底。
+- 「发送并唤醒」复用实例页现成离线激活链（后记十）：页面发消息 → hub `send_message` → `start_instance`（spawn `cwd=workspace`）→ 桥注入 → agent 首轮，零新增。
+
+### 验证（全绿）
+
+- **DOM 实测**（playwright）：dock 存在、`position:fixed`，子元素顺序 `[newWsBtn, sendRepo(46 项), sendText, sendBtn]`，按钮蓝底 `rgb(37,99,235)`、15px ✓；
+- **tkinter 可用性**：`C:\Python313` tkinter 8.6 ✓；复刻 hub 的 `CREATE_NO_WINDOW` 子进程拉起方式实测 `TK_INIT_OK`（隐藏窗口不真弹，机制跑通）✓；
+- 冒烟 13/13（`test_hub_repo_create` 覆盖新状态码语义：400 文件路径/盘根等）；
+- commit `4d32741` 已推送（`6760fe9c..4d32741d main -> main`）；工作区并行流 37 个未提交文件零卷入（只提交 instance_hub.py / hub.html / 测试三件）。
+
+### 注意
+
+- hub 需重启加载新代码（instance_hub.py 改动压在常驻进程里）；hub.html 前端刷新即生效。
 
 ## 相关页面
 

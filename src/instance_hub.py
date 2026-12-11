@@ -73,6 +73,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
 
@@ -971,6 +972,53 @@ class InstanceHub:
             {"error": "hub 形态不支持该端点（P1 管理端点桥接待办）——请直连实例模式使用",
              "hub": True}, status=501)
 
+    # ---------- 插件清单/资产（用户实锤 2026-12-11：实例页 dock 插件 icon 全空——
+    # /api/plugins 与 /plugins-assets 落 api_fallback 501。插件清单与资产是纯磁盘态
+    # （plugins_view/plugin_asset 只读 manifest 文件），hub 复用 plugins 模块同一套函数
+    # 服务（与离线历史复用 Session.load 同一哲学，零双实现）；repo 从 Referer 提取
+    # （页面 URL /<repo>/...，同源 fetch 必带），缺省退全局层视角（workspace 只影响
+    # repo 层扫描路径与启用状态文件，全局层发现与 workspace 无关） ----------
+
+    def _referer_ws(self, request: web.Request) -> Path | None:
+        """Referer http://host/<repo>/... → 该 repo 的 workspace（未知/缺 Referer → None）。"""
+        ref = request.headers.get("Referer") or ""
+        try:
+            first = urlsplit(ref).path.strip("/").split("/", 1)[0]
+            info = self.repos.get(first)
+            if info is None and first:
+                self.scan()
+                info = self.repos.get(first)
+            return info.workspace if info else None
+        except Exception:
+            return None
+
+    async def api_hub_plugins(self, request: web.Request):
+        import plugins as _plugins
+        ws = self._referer_ws(request) or STATIC_DIR.parent
+        try:
+            view = await asyncio.to_thread(_plugins.plugins_view, ws)
+        except Exception as e:
+            return web.json_response({"plugins": [], "error": f"{type(e).__name__}: {e}"})
+        return web.json_response({"plugins": view})
+
+    async def hub_plugins_assets(self, request: web.Request):
+        """/plugins-assets/{name}/{path} —— 与 server.plugins_assets 同口径
+        （plugin_asset 安全解析防穿越；no-cache）。"""
+        import plugins as _plugins
+        name = request.match_info["name"]
+        rel = request.match_info.get("path", "")
+        ws = self._referer_ws(request) or STATIC_DIR.parent
+        try:
+            target = await asyncio.to_thread(_plugins.plugin_asset, ws, name, rel)
+        except Exception:
+            target = None
+        if target is None:
+            return web.json_response({"error": f"[不存在] 插件 {name} 无资产 {rel}"}, status=404)
+        import mimetypes
+        mime = "application/javascript" if target.suffix == ".js" else (
+            "text/css" if target.suffix == ".css" else "application/octet-stream")
+        return web.FileResponse(str(target), headers={"Cache-Control": "no-cache"})
+
     # ---------- 静态页面服务 ----------
 
     async def hub_page(self, request: web.Request):
@@ -1086,6 +1134,9 @@ def create_app(hub: InstanceHub) -> web.Application:
     app.router.add_get("/icons/{name}", hub.icon_route)
     app.router.add_get("/api/i18n", hub.i18n_api)
     app.router.add_get("/i18n/engine.js", hub.i18n_route)
+    # 插件清单/资产（实例页 dock icon 依赖；须在 /api/{rest} 兜底与 /{repo} 通配之前）
+    app.router.add_get("/api/plugins", hub.api_hub_plugins)
+    app.router.add_get("/plugins-assets/{name}/{path:.*}", hub.hub_plugins_assets)
     app.router.add_get("/manifest.json", hub.manifest_route)
     # hub 代服务实例页面：/<repo>/ 与 /<repo>/<path>（放在 /api/* 之后，避免吞路由）
     app.router.add_get("/{repo}/", hub.instance_asset)

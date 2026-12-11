@@ -491,3 +491,62 @@ def test_headless_mode_bridge(env, tmp_path, monkeypatch):
         assert not th.is_alive(), "hub_main 未在 shutdown 后 20s 内退出"
     # sink 已清除
     assert srv_mod._bridge_sink is None
+
+# ---------------- ⑦ 插件清单/资产 hub 直服务（dock icon 修复，2026-12-11） ----------------
+
+def test_hub_plugins_assets(env, tmp_path, monkeypatch):
+    """实例页右侧插件 icon 全空的修复验证：/api/plugins 与 /plugins-assets 原落
+    api_fallback 501。插件清单/资产是纯磁盘态（plugins_view/plugin_asset 只读
+    manifest），hub 复用 plugins 模块同一套函数；repo 从 Referer 提取（同源
+    fetch 必带），缺 Referer 退全局层视角（workspace 只影响 repo 层扫描）。"""
+    import urllib.request
+    import urllib.error
+    import plugins as _pl
+    hub, srv, ws1 = env["hub"], env["srv"], env["ws1"]
+    # 隔离生产全局层（discover 扫 global_plugins_dir()=~/.agt/plugins）→ tmp
+    gdir = tmp_path / "gplugins"
+    gdir.mkdir()
+    monkeypatch.setattr(_pl, "global_plugins_dir", lambda: gdir)
+    # repo 层假插件
+    pdir = ws1 / ".agent" / "plugins" / "demo-icon"
+    (pdir / "assets").mkdir(parents=True)
+    (pdir / "manifest.yml").write_text(
+        "name: demo-icon\nversion: 0.1.0\ndescription: 测试插件\nfrontend: frontend.js\n",
+        encoding="utf-8")
+    body = b"AgtPlugin.addButton({icon:'\xf0\x9f\xa7\xaa'});"
+    (pdir / "frontend.js").write_bytes(body)
+
+    base = f"http://127.0.0.1:{srv.port}"
+    ref = f"{base}/{env['key1']}/"
+
+    def get(path, referer=None):
+        req = urllib.request.Request(base + path)
+        if referer:
+            req.add_header("Referer", referer)
+        return urllib.request.urlopen(req, timeout=8)
+
+    # ① 清单（带 Referer → repo 层可见 + frontend_js 入口 + scope/enabled）
+    with get("/api/plugins", referer=ref) as r:
+        data = json.loads(r.read())
+    assert "plugins" in data
+    fe = next((p for p in data["plugins"] if p["name"] == "demo-icon"), None)
+    assert fe is not None, f"repo 层插件不可见：{[p['name'] for p in data['plugins']]}"
+    assert fe["frontend_js"] == "/plugins-assets/demo-icon/frontend.js"
+    assert fe["scope"] == "repo" and fe["enabled"] is True and fe["version"] == "0.1.0"
+
+    # ② 资产 200 + 字节一致 + no-cache
+    with get("/plugins-assets/demo-icon/frontend.js", referer=ref) as r:
+        assert r.read() == body
+        assert r.headers.get("Cache-Control") == "no-cache"
+
+    # ③ 路径穿越 404（plugin_asset resolve 防护）
+    try:
+        get("/plugins-assets/demo-icon/../manifest.yml", referer=ref)
+        raise AssertionError("路径穿越未拦截")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+
+    # ④ 无 Referer → 全局层视角（demo-icon 在 repo 层，不可见；且不碰生产 ~/.agt）
+    with get("/api/plugins") as r:
+        data = json.loads(r.read())
+    assert all(p["name"] != "demo-icon" for p in data["plugins"])

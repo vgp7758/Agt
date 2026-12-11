@@ -2676,7 +2676,6 @@ REAL_TOOLS = Toolbox(
         "lang": "语言提示(python/js/ts/cs/java/cpp/go...)，不传按扩展名识别",
         "context": "函数体前后额外显示几行（默认 0）",
     }),
-    Tool(web_search, outputs=WEB_SEARCH_OUTPUTS),
     Tool(open_url),
     Tool(read_workflow_spec),
     Tool(read_workflow_demo),

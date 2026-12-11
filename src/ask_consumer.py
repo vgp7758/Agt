@@ -90,7 +90,7 @@ _READ_TOOLS = frozenset({
     "read_workflow_spec", "read_workflow_demo", "query_workflow_node",
     "list_downloadable",
     # 外部信息获取（只读）
-    "web_search", "open_url", "file_parser", "web_reader",
+    "open_url", "file_parser", "web_reader",
     "readme",
 })
 

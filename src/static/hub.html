@@ -44,16 +44,14 @@
   .turn .a{white-space:pre-wrap;word-break:break-all;margin-top:6px}
   .turn .steps{color:var(--dim);font-size:12px;margin-top:4px}
   .loading{color:var(--warn);padding:12px}
-  #sendbar{position:fixed;left:0;right:0;bottom:0;background:#131a2a;border-top:1px solid var(--line);padding:10px 22px;display:none;gap:8px;align-items:center;z-index:40}
-  #sendbar.show{display:flex}
-  #sendText{flex:1;background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
-  #newWs{flex:2.2;background:#0d1322;color:var(--txt);border:1px solid #2d5a8a;border-radius:6px;padding:8px 10px}
-  #newWsBtn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 14px;cursor:pointer}
+  /* 底部 dock：左大按钮新建工作区，右发送栏 */
+  #dock{position:fixed;left:0;right:0;bottom:0;background:#131a2a;border-top:1px solid var(--line);padding:10px 22px;display:flex;gap:14px;align-items:center;z-index:40}
+  #newWsBtn{background:#2563eb;color:#fff;border:none;border-radius:8px;padding:11px 26px;font-size:15px;font-weight:600;cursor:pointer;white-space:nowrap;letter-spacing:2px}
   #newWsBtn:hover{background:#1d4ed8}
-  #newWsBtn:disabled{opacity:.5;cursor:wait}
-  #sendbar2{position:fixed;left:0;right:0;bottom:52px;background:#131a2a;border-top:1px solid var(--line);padding:8px 22px;display:none;gap:8px;align-items:center;z-index:40}
-  #sendbar2.show{display:flex}
-  #sendRepo{background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px}
+  #newWsBtn:disabled{opacity:.55;cursor:wait}
+  #sendRepo{background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px;max-width:220px}
+  #sendText{flex:1;background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+  #sendBtn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 18px;cursor:pointer;white-space:nowrap}
 </style>
 </head>
 <body>
@@ -72,15 +70,9 @@
   </div>
 </div>
 
-<div id="sendbar" class="show">
-  <span class="kv">新建工作区 →</span>
-  <input id="newWs" placeholder="D:\path\to\新项目（目录不存在将自动创建）——回车打开实例页，发送提示词即在该 workspace 拉起会话" />
-  <button id="newWsBtn">打开页面 ↗</button>
-</div>
-
-<div id="sendbar2" class="show">
-  <span class="kv">激活已有 →</span>
-  <select id="sendRepo"></select>
+<div id="dock">
+  <button id="newWsBtn" title="弹系统文件夹选择器，选定目录即开新实例页">新 工 作 区 ↗</button>
+  <select id="sendRepo" title="激活已有 repo"></select>
   <input id="sendText" placeholder="给选中 repo 的实例发消息（离线将自动唤醒，轻仓库约 30s、重仓库冷装配可达 2-5 分钟）…" />
   <button id="sendBtn">发送并唤醒</button>
 </div>
@@ -196,7 +188,7 @@ function esc(s){ return String(s??'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&
 function escAttr(s){ return esc(s).replace(/'/g,'&#39;'); }
 
 /* ---------- 激活发消息 ---------- */
-$('#sendBtn').onclick = async ()=>{
+async function sendMsg(){
   const repo = $('#sendRepo').value; const text = $('#sendText').value.trim();
   if(!repo||!text) return;
   $('#sendBtn').disabled = true; $('#sendText').value='';
@@ -207,30 +199,38 @@ $('#sendBtn').onclick = async ()=>{
     alert((d.ok?'✅ ':'❌ ')+(d.msg||d.error||JSON.stringify(d)));
   }catch(e){ alert('❌ '+e); }
   $('#sendBtn').disabled = false; refresh();
-};
-$('#sendText').addEventListener('keydown', e=>{ if(e.key==='Enter') $('#sendBtn').click(); });
+}
+$('#sendBtn').addEventListener('click', sendMsg);
+$('#sendText').addEventListener('keydown', e=>{ if(e.key==='Enter') sendMsg(); });
 
-/* ---------- 新建工作区（用户提案 2026-12-11：任意目录即开新会话页） ---------- */
+/* ---------- 新建工作区（原生文件夹选择器，用户裁定 2026-12-11 参考截图布局） ---------- */
 async function createWs(){
-  const p = $('#newWs').value.trim();
-  if(!p) return;
-  const btn = $('#newWsBtn'); btn.disabled = true;
+  const btn = $('#newWsBtn'); btn.disabled = true; btn.textContent = '选择目录中…';
+  try{
+    const r = await fetch('/api/repo_pick', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    if(d.ok){ window.open(d.url, '_blank'); refresh(); }
+    else if(d.cancelled){ /* 用户取消，静默 */ }
+    else if(d.error && /对话框|启动失败|异常/.test(d.error)){
+      // 原生对话框起不动（如无桌面会话）→ 退回手填路径
+      const p = prompt(d.error + '\n\n可手动输入工作目录绝对路径：', '');
+      if(p && p.trim()) await createWsManual(p.trim());
+    }
+    else alert('❌ ' + (d.error || ('创建失败 HTTP ' + r.status)));
+  }catch(e){ alert('❌ ' + e); }
+  finally{ btn.disabled = false; btn.textContent = '新 工 作 区 ↗'; }
+}
+async function createWsManual(p){
   try{
     const r = await fetch('/api/repo_create', {method:'POST',
       headers:{'Content-Type':'application/json'}, body: JSON.stringify({workspace:p})});
     const d = await r.json();
-    if(d.ok){
-      $('#newWs').value = '';
-      window.open(d.url, '_blank');
-      refresh();
-    }else{
-      alert('❌ ' + (d.error || ('创建失败 HTTP ' + r.status)));
-    }
+    if(d.ok){ window.open(d.url, '_blank'); refresh(); }
+    else alert('❌ ' + (d.error || ('创建失败 HTTP ' + r.status)));
   }catch(e){ alert('❌ ' + e); }
-  finally{ btn.disabled = false; }
 }
 $('#newWsBtn').addEventListener('click', createWs);
-$('#newWs').addEventListener('keydown', e=>{ if(e.key==='Enter') createWs(); });
 
 refresh(); setInterval(refresh, 3000);
 </script>

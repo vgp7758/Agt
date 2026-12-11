@@ -947,36 +947,33 @@ class InstanceHub:
         repo = request.match_info["repo"]
         return web.json_response(await self.stop_instance(repo))
 
-    async def api_repo_create(self, request: web.Request):
-        """POST {workspace: "D:\\path\\to\\dir"} —— 指定工作目录即开新实例页（用户提案
-        2026-12-11：比"选已有 repo 激活"更需要的是"任意目录开新会话"）。目录不存在
-        自动创建 → 建 repo 目录 + _origin.txt 写路径真值（decode 不靠盘符启发式——
-        路径含字面 '-' 时启发式会还原错）→ scan 收编 → 返回 /<repo>/ 页面 URL。
-        幂等：已是已知 repo 直接返回。发送提示词的"拉起+首轮"链路复用实例页现成的
-        离线激活（send_message → start_instance(cwd=workspace) → 桥注入）。"""
-        try:
-            d = await request.json()
-        except Exception:
-            return web.json_response({"error": "body 需 JSON"}, status=400)
-        raw = str(d.get("workspace") or "").strip().strip('"')
+    # ---------- 新建工作区（任意目录即开实例页） ----------
+
+    def _validate_ws(self, raw: str):
+        """路径校验：返回 (ws_path, error)。绝对路径、非盘根、可解析。"""
+        raw = str(raw or "").strip().strip('"')
         if not raw:
-            return web.json_response({"error": "缺 workspace"}, status=400)
+            return None, "缺 workspace"
         try:
             ws = Path(raw).expanduser().resolve()
         except OSError as e:
-            return web.json_response({"error": f"路径无效：{e}"}, status=400)
+            return None, f"路径无效：{e}"
         if not ws.is_absolute():
-            return web.json_response({"error": "需绝对路径（如 D:\\path\\to\\dir）"}, status=400)
+            return None, "需绝对路径（如 D:\\path\\to\\dir）"
         if ws == Path(ws.anchor):
-            return web.json_response({"error": "不能是盘根目录"}, status=400)
-        created = not ws.exists()
+            return None, "不能是盘根目录"
+        return ws, None
+
+    def _register_workspace(self, ws: Path, created: bool):
+        """建 repo 目录 + _origin.txt 路径真值 → scan 收编 → 返回 (结果 dict, HTTP 状态码)。
+        已是已知 repo 幂等返回同 repo。"""
         if created:
             try:
                 ws.mkdir(parents=True, exist_ok=True)
             except OSError as e:
-                return web.json_response({"error": f"目录创建失败：{e}"}, status=400)
+                return {"error": f"目录创建失败：{e}"}, 400
         elif not ws.is_dir():
-            return web.json_response({"error": "该路径是文件不是目录"}, status=400)
+            return {"error": "该路径是文件不是目录"}, 400
         repo = encode_workspace(ws)
         rd = self.root / repo
         try:
@@ -986,13 +983,70 @@ class InstanceHub:
             if not (origin.exists() and origin.read_text(encoding="utf-8").strip() == want):
                 origin.write_text(want + "\n", encoding="utf-8")
         except OSError as e:
-            return web.json_response({"error": f"注册目录写入失败：{e}"}, status=500)
+            return {"error": f"注册目录写入失败：{e}"}, 500
         self.scan()
         info = self.repos.get(repo)
         if info is None or info.workspace is None:
-            return web.json_response({"error": "scan 后仍不可见（解码异常）"}, status=500)
-        return web.json_response({"ok": True, "repo": repo, "workspace": str(ws),
-                                  "url": f"/{repo}/", "created": created})
+            return {"error": "scan 后仍不可见（解码异常）"}, 500
+        return {"ok": True, "repo": repo, "workspace": str(ws),
+                "url": f"/{repo}/", "created": created}, 200
+
+    async def api_repo_create(self, request: web.Request):
+        """POST {workspace: "D:\\path\\to\\dir"} —— 指定工作目录即开新实例页（用户提案
+        2026-12-11）。目录不存在自动创建；已是已知 repo 幂等返回。发送提示词的
+        「拉起+首轮」链路复用实例页现成离线激活（send_message → start_instance
+        (cwd=workspace) → 桥注入）。手动路径入口；原生对话框走 api_repo_pick。"""
+        try:
+            d = await request.json()
+        except Exception:
+            return web.json_response({"error": "body 需 JSON"}, status=400)
+        ws, err = self._validate_ws(d.get("workspace"))
+        if err:
+            return web.json_response({"error": err}, status=400)
+        payload, status = self._register_workspace(ws, created=not ws.exists())
+        return web.json_response(payload, status=status)
+
+    async def api_repo_pick(self, request: web.Request):
+        """POST {} —— 弹原生文件夹选择对话框（用户裁定 2026-12-11：参考截图布局，
+        点「新工作区」应弹系统文件夹选择器而非手填路径）。hub 子进程跑 tkinter
+        askdirectory（CREATE_NO_WINDOW 隐控制台、对话框仍上桌面），选中路径 →
+        复用 _register_workspace。取消 → {ok:false, cancelled:true}；对话框起不动
+        → 报错由前端退回手填。"""
+        import sys as _sys
+        pick_py = (
+            "import tkinter as tk,sys;"
+            "from tkinter import filedialog;"
+            "r=tk.Tk();r.withdraw();r.attributes('-topmost',True);"
+            "p=filedialog.askdirectory(title='选择新工作区目录（文件夹）');"
+            "r.destroy();sys.stdout.write(p or '')"
+        )
+        flags = 0x08000000 if _sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                _sys.executable, "-c", pick_py,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                creationflags=flags)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"对话框进程启动失败：{type(e).__name__}: {e}"})
+        try:
+            out, errb = await asyncio.wait_for(proc.communicate(), timeout=300)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return web.json_response({"ok": False, "error": "对话框超时（300s 未选择）"})
+        path = (out or b"").decode("utf-8", "replace").strip()
+        if not path:
+            # 空 = 用户取消（exit 0）或对话框异常；区分一下
+            if proc.returncode == 0:
+                return web.json_response({"ok": False, "cancelled": True})
+            return web.json_response({"ok": False, "error": f"对话框异常：{(errb or b'').decode('utf-8','replace').strip()[:200]}"})
+        ws, err = self._validate_ws(path)
+        if err:
+            return web.json_response({"ok": False, "error": err})
+        d, status = self._register_workspace(ws, created=False)
+        return web.json_response(d, status=status)
 
     async def api_instance_message(self, request: web.Request):
         repo = request.match_info["repo"]
@@ -1283,6 +1337,7 @@ def create_app(hub: InstanceHub) -> web.Application:
     app.router.add_post("/api/instances/{repo}/stop", hub.api_instance_stop)
     app.router.add_post("/api/instances/{repo}/message", hub.api_instance_message)
     app.router.add_post("/api/repo_create", hub.api_repo_create)
+    app.router.add_post("/api/repo_pick", hub.api_repo_pick)
     app.router.add_post("/api/instances/{repo}/register", hub.api_instance_register)
     app.router.add_get("/api/history", hub.api_history)
     app.router.add_get("/api/sessions", hub.api_sessions)

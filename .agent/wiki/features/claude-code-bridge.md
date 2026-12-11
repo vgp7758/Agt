@@ -1,6 +1,6 @@
 # Claude Code 桥接 · `claude mcp serve` + ccs.py REPL 服务 + 跨宿主接入文档（2026-10-16/17 实战沉淀）
 
-> Claude Code 官方支持把自己暴露为**标准 stdio MCP server**（`claude mcp serve`）——任何 MCP 宿主（agt / Cursor / Cline / Claude Desktop / VS Code Copilot…）都能接。接入文档：[claude-code-bridge.md](../../docs/claude-code-bridge.md)（两层结构：通用层协议与坑 + 宿主层各家注册命令）；REPL 包装：随包 `src/assets/tools/ccs.py`（repo `tools/` 有同步份）。
+> Claude Code 官方支持把自己暴露为**标准 stdio MCP server**（`claude mcp serve`）——任何 MCP 宿主（agt / Cursor / Cline / Claude Desktop / VS Code Copilot…）都能接。接入文档：[claude-code-bridge.md](../../../docs/claude-code-bridge.md)（两层结构：通用层协议与坑 + 宿主层各家注册命令）；REPL 包装：随包 `src/assets/tools/ccs.py`（repo `tools/` 有同步份）。
 
 ## 三个件
 

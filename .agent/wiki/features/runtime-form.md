@@ -10,7 +10,7 @@
 - **我在什么形态下跑**——CLI 交互 / WebUI 服务（含服务地址与端口）/ 云容器（含隧道公网入口与生命周期）/ 消息桥接（daemon 转发）
 - **外界怎么和我说话**——浏览器开哪个地址；脚本/服务/其它机器走哪个端点推消息（[外部事件注入](external-injection.md)）
 - **我的数据在哪**——workspace 与数据目录
-- **我该怎么表现**——网页气泡场景要渲染友好（markdown/文件引用控件）、终端场景要纯文本紧凑；知道被 daemon 桥接（如 [OKX A2A](okx-a2a.md)）才知道回复要走回执协议
+- **我该怎么表现**——网页气泡场景要渲染友好（markdown/文件引用控件）、终端场景要纯文本紧凑；知道被 daemon 桥接才知道回复要走回执协议
 
 ## 实现与设计约束
 
@@ -35,5 +35,4 @@
 - [agents-admin · FUNC_REGISTRY / runtime_env](agents-admin.md) — 装配入口（`{func:runtime_env()}`）与下拉 UI、docstring tooltips
 - [外部事件注入](external-injection.md) — runtime_env 输出里的指路目标（脚本/服务/机器 → `/api/callback`）
 - [桌面版 · 数据根](desktop-mode.md) — 运行形态的另一种区分维度（`AGT_DESKTOP`，数据根差异；本页是「交互形态」维度，两者互补）
-- [OKX A2A Agent 服务店铺](okx-a2a.md) — 消息桥接形态的实例（a2a_bridge → agt 后端）+ 容器内运行形态验证
 - [v0.29.5 发布记录](../releases/v0.29.5.md) — 本功能随版发布

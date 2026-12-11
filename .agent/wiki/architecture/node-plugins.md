@@ -193,7 +193,7 @@ Windows 上 `importlib.util.spec_from_file_location` + `exec_module` 偶发不�
 
 ## 相关
 
-- [工作流引擎](workflow-engine.md) — 节点调度器 / `_Ctx` / `NODE_HANDLERS`
+- [工作流引擎](workflow-hooks.md) — 节点调度器 / `_Ctx` / `NODE_HANDLERS`
 - [工作流引擎与钩子 · 13 类节点速查](workflow-hooks.md#13-类节点速查) — AND/OR 节点语义
 - [工作流编辑器 UX](../features/editor-ux-improvements.md) — EdFW 咨询点的渲染细节
 - [v0.19.2 发布记录](../releases/v0.19.2.md) — AND/OR 随该版发布

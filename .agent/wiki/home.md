@@ -1,10 +1,15 @@
+## 快速事实增补（2026-12-09 · 二 · v0.35.x 发布记录补齐：20 版独立页 + 索引）
+
+- **v0.35.x 发布记录补齐（2026-12-09）**：此前 `releases/` 止于 v0.34.4，v0.35.0~0.35.23 共 20 个已发布版本只有 `home.md` 流水账和 [release-publish](features/release-publish.md) 十次实战散记、无独立发布页。本轮按 tag 提交 + 实战记录逐版补齐：每页统一「发布通道 / 版本内容 / 更新方式 / 版本演进 / 相关页面」五段，发布工程坑（② 半成功系列 / tag 缺口 / 0.35.10 李鬼占号 / 关键字误判门控 / `.agent` 整包忽略）如实记录；另建 [v0.35.x 索引](releases/v0.35.x-index.md)（版本清单 + 跳号说明：0.35.7/10/15/20）。wiki-viewer 目录排序同步改自然序（v0.35.2 在 v0.35.11 前）。全库 153 页 0 失效链接。
+
+## 快速事实增补（2026-12-09 · wiki-viewer 阅读插件 + wiki 链接清账）
+
+- **wiki-viewer 插件与 wiki 链接清账（2026-12-09，用户提案「业务记录不进开发文档 + 做一个能看 wiki 的插件」）**：①`.agent/wiki/` 内 30 处指向已迁出业务页（job-hunt / okx-a2a / scnet / pv-producer / android-termux）的失效链接 + 22 处历史路径深度错全部修掉，全库 131 页 0 失效相对链接；业务记录正本在 `docs/branch_files/`（gitignore 不入库）。②新增插件 `wiki-viewer`（随包种源 `src/assets/plugins/wiki-viewer/` → `.agent/plugins/wiki-viewer/`）：dock 📖 新页签打开 `/wiki`，左侧分组快捷目录（速览/架构/功能/指南/发布记录）+ 搜索 + 本页大纲，右侧 Markdown 渲染（标题锚点/表格/代码围栏/引用/列表），页内 `.md` 相对链接点击跳页+锚点、外链新页签、wiki 外相对路径落 `/api/asset`。后端两条只读路由（tree/page），路径 resolve 越界拒绝、仅 md、≤2MB；只读不碰 wiki 写入（仍归 wiki-tools）。③`src/server.py` 加 `@app.get("/wiki")` 静态页路由；`tests/test_wiki_viewer.py` 15 项全过。详见 [wiki-viewer](features/wiki-viewer.md)
+
 ## 快速事实增补（2026-10-03 · 二 · awesome-openrouter PR 被关复盘 + 反馈章节诚实化）
 
 - **awesome-openrouter PR #132 被关（2026-10-03）**：维护者两理由——「no traction」（硬事实，awesome 列表=热度认证，无法速成）+「docs link invalid」（实锤：`docs/` 只有散文件无入口 README，PR 链接 404）。当日两修复：①新建 `docs/README.md` 索引页（六篇架构导航 + 规范 + 指引）根治死链；②README 反馈章节撤过时承诺「直达作者手机/飞书实时推送」（随包 webhook 已于 v0.31.2 撤销，详见 [feedback](features/feedback.md#随包-webhook-撤销v0312--readme-反馈章节诚实化2026-10-03)），GitHub Issues 置顶推荐。**策略：现在不重提**——PR 下礼貌回复留好印象，攒 traction（知乎 blog 系列 06 篇待发 + PyPI 版本节奏），star ≈50+ 再提新 PR；复盘与策略见 [promotion 推广页](guides/promotion.md)
 
-## 快速事实增补（2026-10 · 求职投递管线启动：岗位雷达 + playwright 代投 + 邮件互动通道）
-
-- **求职投递管线（2026-10，用户委托）**：用户把「投递 + 与招聘方邮件互动」全权委托给 Agent，只在真有机会时出面细聊。进展：①**首封已投**——Enveritas（Python 后端 $135-155k Worldwide）官方邮箱直投 jobs@enveritas.org（resume_en.docx + 个性化 cover letter），IMAP 盯 bounce 中；②**Tether 视频题攻坚完成**——用户照逐字稿自录三段（53s/54s/51s，首录即控时），经 ffmpeg 校验 + 抽帧 + YuNet 人脸检测兜底（`<img>` 发 vision 注入失败）+ 720p 压缩（100MB→2.2MB），Ziggeo 上传转码全 READY，**唯一卡点剩 Send 前组件状态机**（逐题 Trim/Skip 确认）；③岗位雷达每 2h 巡逻（162→158 条地理过滤后可行）；④IMAP 读信通道已验证，回复跟踪待挂。详情见 [job-hunt](features/job-hunt.md)
 
 ## 快速事实增补（2026-10-04 · WebUI 界面国际化 i18n 第 1 步：中英双向字典引擎）
 

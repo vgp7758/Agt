@@ -68,7 +68,6 @@ caller: 汇报对象（answer 完成后路由给谁）——留空=自动捕获�
 
 - `tools/svg_tools.py` 四专属工具只挂进本 agent schema（svg_to_png 双后端 / pngs_to_video / concat_videos / mix_audio），引擎零改动
 - 创建走 write_file yml 官方路径（create_agent 退役后的实战印证）
-- 详见 [pv-producer](../features/pv-producer.md)
 
 ## 子 Agent skills: 字段——技能装备机制：键鼠操作抽成 desktop-ops 技能（2026-10-16，用户裁定，commit 3f0bf0d）
 

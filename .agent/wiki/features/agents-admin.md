@@ -364,7 +364,7 @@ load_agents_index 返回的 path 是 str（".agent/agents/coder.yml"）
 | `_fb_of(meta)` | 读侧归一：三形态 → `(chain 逗号串, policy)`；未声明 → `('', '')` |
 | `_fb_yaml_value(body)` | 写侧：非空才产出 yml 值（list / `{chain,policy}`，与 `_parse_agent_fallback` 读形态对齐）；空 → None 不写键 |
 
-引擎侧解析与消费详见 [multi-agent · 声明级回退链](../architecture/multi-agent.md)；全局链配置见 [配置体系](config-and-models.md)。
+引擎侧解析与消费详见 [multi-agent · 声明级回退链](../architecture/multi-agent.md)；全局链配置见 [配置体系](../guides/config-and-models.md)。
 
 ### 作用域变更：表单链 = react 专用 + 复活路径双补（2026-09-15）
 
@@ -411,10 +411,10 @@ load_agents_index 返回的 path 是 str（".agent/agents/coder.yml"）
 - **`except Exception: pass` 的代价**（f177674 教训）：api_agents_list 的兜底 except 把 str/Path 的 AttributeError 吞成"恒空 meta"，表象指向声明而根因在读侧——宽 except 只配 debug 日志；且验证必须覆盖"列表里真有子 Agent"的分支（临时 workspace 无子 Agent 时该分支从未执行，`_main_` 分支掩盖了它）
 - 主 Agent assembly 的具体项数/内容随 main.yml 演进变化，上表是 2026-08 快照；结构性事实（text/动作交错 + 尾部 seg 段）是稳定的
 - assembly DSL 完整语义（段级 + 项级 + 必装段自动补插 + **`|optional` 真语义**）见 [multi-agent · assembly DSL](../architecture/multi-agent.md#assembly-dsl上下文装配配方)
-- 模型/回退链字段语义（models.json 档案）见 [配置体系](config-and-models.md)
+- 模型/回退链字段语义（models.json 档案）见 [配置体系](../guides/config-and-models.md)
 
 ## 相关页面
 
 - [multi-agent](../architecture/multi-agent.md)——声明与生命周期（两种格式）、assembly DSL（含 optional 真语义）、主 Agent 配方、recap_gen 挂钩两代来源
-- [config-and-models](config-and-models.md)——模型/回退链配置
+- [config-and-models](../guides/config-and-models.md)——模型/回退链配置
 - [bubble-interaction](bubble-interaction.md)——answer 多 Agent 分页（子 Agent 输出的前端展示侧）

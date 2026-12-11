@@ -386,7 +386,7 @@ scene 格式与 [llm_calls.jsonl](#llm_callsjsonl-每条记录) 同源：react/r
 
 **修复（src/server.py，commit 随 v0.29.5）**：预检 socket 加 `s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)` 再 bind——预检与真实监听语义自此一致。
 
-**配套（容器侧）**：`okx/start_agt.sh` 加固——kill 旧进程后**循环探测端口 bind 可用**再启动（实测等待 ~5s TIME_WAIT 自然释放），见 [OKX A2A · 容器更新](../features/okx-a2a.md)。
+**配套（容器侧）**：`okx/start_agt.sh` 加固——kill 旧进程后**循环探测端口 bind 可用**再启动（实测等待 ~5s TIME_WAIT 自然释放）。
 
 **教训**：凡「预检/探测」类代码必须与目标程序的实际行为同语义（同选项、同协议栈）——预检不是独立真值源，是真实监听的提前模拟，语义漂移即新故障点。与 [callback AGT_HOME 修复](../features/external-injection.md#agt_home-读取-bug所有回调被拒2026-09-19commit-523f8ba) 同族：凡「读全局配置/探测资源」都要过**真相源的解析层**，`~/.agt` 与裸 bind 都只是默认值。
 

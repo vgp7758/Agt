@@ -4,7 +4,7 @@
 > → 消息进该实例 **inbox** 并**唤醒它跑一轮**（等价于 `push_message(..., wake=True)`）。推文件加 `X-Cb-Type: file`。
 > 2026-09-19 交付：对外文档 [docs/external-injection.md](../../../docs/external-injection.md) + Agent 自我认知指路（`{func:runtime_env()}`）+ 修掉「AGT_HOME 非默认环境下回调全被拒」的真 bug（commit `523f8ba`）。
 
-**为什么需要它（用户提案 2026-09-19）**：「当前其它实例并不清楚如何让脚本通过 api 向自己发送消息吧」——回调端点 2026-09-14 就有了（见 [SCNet 异步生产流水线](scnet-async-pipeline.md)），但知识只散在 wiki/对话里，**Agent 自己不必然知道**。补法是「写一份仓库文档 + 在自我认知模块里指路」，让任意实例的模型在该用时能自己找到答案。
+**为什么需要它（用户提案 2026-09-19）**：「当前其它实例并不清楚如何让脚本通过 api 向自己发送消息吧」——回调端点 2026-09-14 就有了，但知识只散在 wiki/对话里，**Agent 自己不必然知道**。补法是「写一份仓库文档 + 在自我认知模块里指路」，让任意实例的模型在该用时能自己找到答案。
 
 ## 三层通道总览
 
@@ -80,7 +80,6 @@
 
 ### 相关页面
 
-- [SCNet 异步生产流水线](scnet-async-pipeline.md) — `/api/callback` 的诞生场景（容器产物回传唤醒），端点实现与隧道坑的原始记录
 - [多实例组网](../architecture/multi-instance.md) — Agent 侧工具通道（`remote_message` / `remote_ask` / `remote_call_tool`）与工具级直执行
 - [用户交互](user-interaction.md) — 消息进 inbox 的唤醒语义、后台通知轮标签
 - [/api/status](api-status.md) — 只读状态快照端点

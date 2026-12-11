@@ -507,7 +507,7 @@ def _openai_client(self) -> OpenAI:
 
 **修复**：保存语义改**合并**——表单键写入新值，非表单键原样保留。jev 两字段（`jev_base_url`/`jev_api_token`）纳入表单管理后，「未知配置」报错与面板重开为空一并消除。
 
-**为什么值得单独立条**：这是 `set_config` 通道的通用语义修复，不只 jev——所有「手改 settings.json + 后来用 UI 保存过一次设置」的场景都被波及过（手改值无痕丢失）。同类「整体覆盖丢字段」家族见 [background-scheduler · 覆盖式重建抹掉直写值](background-scheduler.md)（session extra_state 版）——两处同哲学：**部分视图写回整体存储必须 merge，不得 replace**。
+**为什么值得单独立条**：这是 `set_config` 通道的通用语义修复，不只 jev——所有「手改 settings.json + 后来用 UI 保存过一次设置」的场景都被波及过（手改值无痕丢失）。同类「整体覆盖丢字段」家族见 [background-scheduler · 覆盖式重建抹掉直写值](../features/background-scheduler.md)（session extra_state 版）——两处同哲学：**部分视图写回整体存储必须 merge，不得 replace**。
 
 **生效**：server.py 引擎层，`/restart`；随 v0.30.0 发布（[v0.30.0 发布记录](../releases/v0.30.0.md)）。
 

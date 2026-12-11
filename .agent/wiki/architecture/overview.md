@@ -26,7 +26,7 @@ WebUI 层   static/（index.html 编辑器 + editor.html 画布 + agents/setting
 资产层     assets/（main.yml 装配 + workflows/ + agents/*.md + nodes_builtin/ + presets）
 ```
 
-要点：外置工具体系见 [tool-externalization](tool-externalization.md)（含判别标准）；节点插件化见 [node-plugins](node-plugins.md)。
+要点：外置工具体系见 [tool-externalization](../features/tool-externalization.md)（含判别标准）；节点插件化见 [node-plugins](node-plugins.md)。
 
 ## 一轮对话的数据流
 

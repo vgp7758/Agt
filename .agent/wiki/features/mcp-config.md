@@ -46,7 +46,7 @@
 
 单元验证 4 场景全过：repo 内的 server / 只在全局的 server / 不存在的 server 报错清单 / 单路径兼容。
 
-用法：工具调用 `reload_mcp_server(name)`，或 CLI `/reload_mcp <name>`（name 为 `mcpServers` 键名）。实测场景见 [SCNet 凭证用户名变更](../guides/scnet.md)。
+用法：工具调用 `reload_mcp_server(name)`，或 CLI `/reload_mcp <name>`（name 为 `mcpServers` 键名）。
 
 ## 全量重载：/reload_mcp 无参数 = 重读两级配置重建全部（2026-09-18，commit c3554c9，用户提案）
 

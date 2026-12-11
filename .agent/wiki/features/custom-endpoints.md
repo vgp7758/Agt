@@ -11,7 +11,7 @@
 | 决策 | 值 | 理由 |
 |---|---|---|
 | 路径前缀 | 强制 `/custom/` 开头 | 与 `/api/*` 框架端点物理隔离，永不冲突 |
-| 挂载机制 | FastAPI 运行时路由（`app.add_api_route`） | 与[插件路由](plugin-sdk.md)同通道（plugins.py 先例），免重启 |
+| 挂载机制 | FastAPI 运行时路由（`app.add_api_route`） | 与[插件路由](../architecture/plugin-sdk.md)同通道（plugins.py 先例），免重启 |
 | 持久化 | `<workspace>/.agent/endpoints.json` | 服务/实例重启自动重挂（`restore_all`），零丢失 |
 | 鉴权 | 默认 `token`（`X-Cb-Token`/`?token=` == settings.json 的 `callback_token`）；`auth="none"` 显式豁免 | 与 [/api/callback](external-injection.md) 同一凭据体系；公开 webhook 自行验签 |
 
@@ -50,7 +50,7 @@ def main(req):            # sync 或 async def 均可；>60s 超时 → 504
 
 ## 施工中抓到的两个坑（L3 实测 2026-11-16，均已修）
 
-1. **handler 注解 422**：`future annotations` 下 handler 的类型注解按**模块 globals** resolve——`Request` 局部 import 时 resolve 失败，FastAPI 把 request 当必填 query 参数 → **一切请求 422**。修复：模块级 `from fastapi import Request as _FastAPIRequest` + 字符串注解。**plugins.py L408 同款坑**（2026-10-15 实锤），见 [插件 SDK · 路由 422 根治](plugin-sdk.md#插件路由-422-根治future-annotations--fastapi-注解-resolve2026-101516隔离实例实锤)
+1. **handler 注解 422**：`future annotations` 下 handler 的类型注解按**模块 globals** resolve——`Request` 局部 import 时 resolve 失败，FastAPI 把 request 当必填 query 参数 → **一切请求 422**。修复：模块级 `from fastapi import Request as _FastAPIRequest` + 字符串注解。**plugins.py L408 同款坑**（2026-10-15 实锤），见 [插件 SDK · 路由 422 根治](../architecture/plugin-sdk.md#插件路由-422-根治future-annotations--fastapi-注解-resolve2026-101516隔离实例实锤)
 2. **重放后 push() 失绑**：`restore_all` 不传 agent 时重放出的 `push()` 是 None → 端点代码调用 NameError → 500。修复：`restore_all` 缺省从 `server._agent`（start_server 注入态）取
 
 ## 验证（L3 TestClient，十九场景全过）
@@ -67,6 +67,6 @@ def main(req):            # sync 或 async def 均可；>60s 超时 → 504
 ## 相关页面
 
 - [外部事件注入](external-injection.md) —— `/api/callback` 固定回调通道（本工具是其「Agent 自定义端点」扩展）；token 凭据体系同源
-- [插件 SDK](plugin-sdk.md) —— 挂载同通道（FastAPI 运行时路由）与注解 422 同款坑的原始记录
+- [插件 SDK](../architecture/plugin-sdk.md) —— 挂载同通道（FastAPI 运行时路由）与注解 422 同款坑的原始记录
 - [/api/status](api-status.md) —— 实例地址确认（端点 URL = `http://<实例地址>/custom/...`）
 - [ask-user](ask-user.md) 之外的 Agent 交互入口对照：`push()` 走 [用户交互](user-interaction.md) 的 inbox 唤醒语义

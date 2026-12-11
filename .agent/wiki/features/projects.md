@@ -108,4 +108,4 @@ commit 已落本地；GitHub 断网待补推（与此前积压同批）。
 - [多实例组网](../architecture/multi-instance.md)——remote 成员来源（REMOTE_SERVERS）、看板远程实例管理
 - [定时/到点任务调度](background-scheduler.md)——巡检任务用的 `add_schedule code` 通道与静默语义
 - [施工委托](construction-delegation.md)——同源的「引擎/钩子派活给具名子 Agent」范式
-- [coordinator 声明](../../.agent/agents/coordinator/coordinator.md) · [project_tools.py](../../.agent/tools/project_tools.py)
+- [coordinator 声明](../../agents/coordinator/coordinator.md) · [project_tools.py](../../tools/project_tools.py)

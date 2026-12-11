@@ -83,7 +83,7 @@ tools="brief"（默认）  → 整段 user+answer 原文 + 工具调用折叠成
 tools="full"          → 展开每个工具调用的入参与结果（旧行为默认）
 ```
 
-**关键语义——被折叠为结构摘要的轮也可整段召回**：上下文引擎的「全档满 → 折叠成结构摘要」只是**投影渲染侧**的事（见 [上下文引擎 · 分档投影](../architecture/context-engine.md#分档投影轮间)），那一轮的 user/answer **原文始终留在 `turns` 里**——`recall_turn` 命中后 `brief` 模式即以整段原文返回。工具调用的过程细节（入参/结果）在 brief 模式下不展开，按 `call_id` 用 `agent_query_tool_detail` 查（与 [多实例 · 会话诊断工具](multi-instance.md) 同族）。
+**关键语义——被折叠为结构摘要的轮也可整段召回**：上下文引擎的「全档满 → 折叠成结构摘要」只是**投影渲染侧**的事（见 [上下文引擎 · 分档投影](../architecture/context-engine.md#分档投影轮间)），那一轮的 user/answer **原文始终留在 `turns` 里**——`recall_turn` 命中后 `brief` 模式即以整段原文返回。工具调用的过程细节（入参/结果）在 brief 模式下不展开，按 `call_id` 用 `agent_query_tool_detail` 查（与 [多实例 · 会话诊断工具](../architecture/multi-instance.md) 同族）。
 
 `contains_reasoning=True` 时，`_format_turn_full` 对每步与回答附带 reasoning 文本。
 

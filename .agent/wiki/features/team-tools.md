@@ -66,7 +66,7 @@ members:
 >
 > **补全三件**：hooks 补 `turn_end: recap_gen`；assembly 补 `history|optional` + `user_message` + `steps`；删占位残留。
 >
-> **同批六 Agent 统一挂团队看板 func**（`- func: get_team_profiles()` 加进各自 assembly 尾部）——配套做了**视角机制**：`resolve_assembly_func(name, viewer_id)`（src/agent_config.py）签名探测式传参会话所属 agent（src/session.py func 项求值转发 `self._asm_agent_id`），`get_team_profiles` 据此 **exclude 看者自己**——子 Agent 装配看板时能看到主 Agent 忙闲 + 其他队友 + 各自 recap（它们本就有 agent_ask/notify 通信工具，此前却不知道队友是谁）；**不再恒 exclude 主 Agent**。顺带修掉恒 ImportError 坏路径（`from multiagent import format_team`——那是 AgentRegistry 方法非模块级函数，异常被吞恒空串）→ 改走运行时挂点 `_RUNTIME_AGENT`。无 viewer_id 参数的函数（runtime_env 等）不受影响。详见 [multi-agent · func viewer_id](../../architecture/multi-agent.md) 与 [agents-admin · FUNC_REGISTRY 扩容](../agents-admin.md)。
+> **同批六 Agent 统一挂团队看板 func**（`- func: get_team_profiles()` 加进各自 assembly 尾部）——配套做了**视角机制**：`resolve_assembly_func(name, viewer_id)`（src/agent_config.py）签名探测式传参会话所属 agent（src/session.py func 项求值转发 `self._asm_agent_id`），`get_team_profiles` 据此 **exclude 看者自己**——子 Agent 装配看板时能看到主 Agent 忙闲 + 其他队友 + 各自 recap（它们本就有 agent_ask/notify 通信工具，此前却不知道队友是谁）；**不再恒 exclude 主 Agent**。顺带修掉恒 ImportError 坏路径（`from multiagent import format_team`——那是 AgentRegistry 方法非模块级函数，异常被吞恒空串）→ 改走运行时挂点 `_RUNTIME_AGENT`。无 viewer_id 参数的函数（runtime_env 等）不受影响。详见 [multi-agent · func viewer_id](../architecture/multi-agent.md) 与 [agents-admin · FUNC_REGISTRY 扩容](agents-admin.md)。
 
 #### 补记五：跨实例七 Agent 声明巡检——8000 实例（comfy repo）修补闭环（2026-09-02）
 

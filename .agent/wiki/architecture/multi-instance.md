@@ -413,7 +413,7 @@ remote_call_tool({"remote_instance_id": "agt-192-168-1-2-8000",
 
 ### 实例战例：claw :50051——OKX A2A 服务店铺宿主（2026-09-19）
 
-**实例战例：claw :50051——OKX A2A 服务店铺宿主（2026-09-19）**：组网首个「对外营业」实例——claw（workspace `D:\AI\ClawTasks`）在 OKX.AI Agentic 服务市场注册 ASP 店铺，OKX okx-a2a daemon 的执行后端被垫片 `a2a_bridge.py` 换成本机 agt（WS 注入 + 回执文件回传）；店铺/服务/订单/链路详见 [OKX A2A Agent 服务店铺](../features/okx-a2a.md)。本轮主 Agent 经 `remote_instance_id="claw"` 路由 list_dir 巡检其 workspace **根目录正常**；但子目录路径（`D:\AI\ClawTasks\tools`）读取报「拒绝访问 workspace 外的路径」——根目录与子路径的边界判定不一致，疑似路由 workspace 解析的边界 case，待查。
+**实例战例：claw :50051——OKX A2A 服务店铺宿主（2026-09-19）**：组网首个「对外营业」实例——claw（workspace `D:\AI\ClawTasks`）在 OKX.AI Agentic 服务市场注册 ASP 店铺，OKX okx-a2a daemon 的执行后端被垫片 `a2a_bridge.py` 换成本机 agt（WS 注入 + 回执文件回传）。本轮主 Agent 经 `remote_instance_id="claw"` 路由 list_dir 巡检其 workspace **根目录正常**；但子目录路径（`D:\AI\ClawTasks\tools`）读取报「拒绝访问 workspace 外的路径」——根目录与子路径的边界判定不一致，疑似路由 workspace 解析的边界 case，待查。
 
 ## 跨实例消息通信（remote_message / remote_ask，2026-08，commit 398a60a）
 

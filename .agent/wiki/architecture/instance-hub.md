@@ -6,7 +6,7 @@
 >
 > 实现：`src/instance_hub.py`（单文件常驻）+ `src/chat.py --hub`（实例 headless 形态）+
 > `src/server.py` transport 层（`set_bridge_sink`）+ `src/static/hub.html`（管理页）。
-> 冒烟：`test/test_instance_hub.py`（6 用例隔离全绿）。
+> 冒烟：`test/test_instance_hub.py`（13 用例隔离全绿）。
 
 ## 形态总览
 
@@ -21,9 +21,9 @@ agT 实例子进程（chat.py --hub …，headless：不绑 HTTP server，agent 
 ```
 
 - **无端口实例**：实例由 hub `subprocess` 拉起（`python -u chat.py --hub ws://127.0.0.1:9100/ws/instance/<fixed-dir> --workspace <path>`，`-u` 无缓冲——取证教训见后记五；cwd=workspace，Windows CREATE_NO_WINDOW）。`--workspace` 在 chat.py 模块顶部**任何重量级 import 之前**早期 chdir——`real_tools.WORKSPACE`/`session.REPOS_DIR` 都是 import 期快照，晚 chdir 全指错。
-- **消息激活**：页面向某 repo 发消息时 hub 才拉起对应实例（等 hello 注册总超时 600s + 0.5s 轮询——进程死亡 <1s 提前检出、装配慢不杀；轻仓库冷启典型 10-60s、重仓库可达 2-5 分钟，页面先显"🚀 正在唤醒…"）。
+- **消息激活**：页面向某 repo 发消息时 hub 才拉起对应实例（等 hello 注册总超时 600s + 0.5s 轮询——进程死亡 <1s 提前检出、装配慢不杀；轻仓库冷启典型 10-60s、重仓库可达 2-5 分钟，页面先显"🚀 正在唤醒…"）。同一激活链也被「新建工作区」复用（后记十）——新目录建页后发首条消息即走此链拉起首轮。
 - **不自动杀**：启停全手动（hub 管理页按钮 / `POST /api/instances/<id>/start|stop`），无 idle 回收（用户裁定）。stop = 桥内 shutdown 优雅退 → 3s 不退 terminate → 再 3s 不退 kill。
-- **注册表真源**：扫 `repos_root()`（~/.agt/repos/*，目录名 = workspace 路径编码，`session._repo_key` 同规则：`D:\AI_Usings\Agt` → `D--AI_Usings-Agt`）+ `_origin.txt`（编码真值，解码优先）+ `~/.agt/hub/state.json`（repo→pid/last_active/mode 持久化，**无端口池**——用户裁定取消）。手工 HTTP 模式实例只登记（`POST /api/instances/<id>/register`）不重复拉起。⚠️ scan 恢复语义只属于启动时刻——运行期轮询绝不覆写活句柄（后记五真凶 B）。
+- **注册表真源**：扫 `repos_root()`（~/.agt/repos/*，目录名 = workspace 路径编码，`session._repo_key` 同规则：`D:\AI_Usings\Agt` → `D--AI_Usings-Agt`）+ `_origin.txt`（编码真值，解码优先）+ `~/.agt/hub/state.json`（repo→pid/last_active/mode 持久化，**无端口池**——用户裁定取消）。手工 HTTP 模式实例只登记（`POST /api/instances/<id>/register`）不重复拉起。⚠️ scan 恢复语义只属于启动时刻——运行期轮询绝不覆写活句柄（后记五真凶 B）。新 repo 目录也可经 `POST /api/repo_create` 创建收编（后记十）。
 - **并发安全**：per-repo `asyncio.Lock`（同 repo 并发激活只拉一次；Lock 不可重入——`send_message` 激活链持锁直调 `_start_instance_locked`，不得走公开入口二次抢锁）；拉起前探活（桥 online / proc 存活 / state.json pid）防重复。
 
 ## 桥协议（hub↔实例注册 WS 上的 JSON 帧）
@@ -87,8 +87,10 @@ agT 实例子进程（chat.py --hub …，headless：不绑 HTTP server，agent 
 
 repo 实例子进程列表卡（状态灯 online/进程在/离线 + pid + 内存(psutil) + 模型/版本 + 最近
 活跃）+ ▶启动/⏹停止按钮 + 🗂会话列表（`/api/sessions` 离线可读）+ 历史预览弹窗
-（`/api/history` 渲染轮次）+ 底部激活发消息条（选 repo → `POST /api/instances/<id>/message`，
-离线自动唤醒）+ "打开实例页面 ↗"（`/<fixed-dir>/`）。3s 轮询刷新。
+（`/api/history` 渲染轮次）+ 底部两行操作条——「新建工作区」置顶主入口（任意目录 →
+`POST /api/repo_create` → 新页签开实例页，见后记十）+「激活已有」（选 repo →
+`POST /api/instances/<id>/message`，离线自动唤醒）+ "打开实例页面 ↗"（`/<fixed-dir>/`）。
+3s 轮询刷新。
 
 ## CLI 入口
 
@@ -352,6 +354,31 @@ hub 侧配套（commit 103f025）：页面 WS 收到 `{"action":"ping"}` 由 **h
 ### 顺带发现：hub 重启连带杀掉它拉起的实例
 
 `stop_service` 是进程树杀——hub 重启时把 comfy 实例陪着带走，hub 重启后实例卡显示 offline。非 bug：重新点开/发消息即自动唤醒（实测 24s 上线）。「hub 重启后自动重新收编存活实例进程」列为待裁定项。
+
+## 后记十：新建工作区一键开会话——指定任意目录即开实例页（2026-12-11，用户提案，commit fdf5c12）
+
+用户：hub 页底部「选已有 repo 激活」之外，更需要「**指定一个工作目录 → 打开新页面 → 发送提示词在该 workspace 拉起会话开始首轮交互**」。
+
+### 实现
+
+**后端 `POST /api/repo_create {workspace}`**（instance_hub.py `api_repo_create`）：
+
+- 目录不存在自动创建（`mkdir parents`）；是文件/盘根/非绝对路径 → 400；
+- repo 目录（`repos_root/<encode_workspace>`）+ `_origin.txt` 写**路径真值**——decode 不靠盘符启发式（路径含字面 `-` 时启发式会还原错，origin 是唯一真源）；
+- `scan()` 收编 → 返回 `{ok, repo, url:"/<repo>/", created}`；已存在 repo **幂等**（同 repo、`created:false`）。
+
+**前端 hub.html**：底部改两行——「新建工作区」输入框置顶为主入口（回车/按钮 → POST repo_create → `window.open` 新页签 + 刷新列表），原「激活已有」下移为 `sendbar2`。
+
+**「发送提示词 → 拉起 → 首轮」零新增**：复用实例页现成离线激活链——页面发消息 → hub `send_message` → `start_instance`（spawn `cwd=workspace`，`--workspace` 早期 chdir）→ 桥注入 → agent 首轮。
+
+### 验证（playwright e2e 全链）
+
+1. hub 页输入 `D:\AI_Usings\hub-e2e-demo`（不存在）→ 自动创建 ✓；
+2. 新页签打开 `/D--AI_Usings-hub-e2e-demo/`（repo key 正确编码）✓；
+3. 发送「回复一个字：pong」→ 🚀 实例未运行正在唤醒 → ✅ 实例已连接（hub 桥模式）→ ✅ 消息已注入 → **qwen 回答 pong** ✓；
+4. 冒烟 13/13（新增 `test_hub_repo_create` 五场景：含字面 `-` 目录的 decode 真值 / 幂等 / 盘根 / 文件路径 / 非 JSON 400）。
+
+测试产物（临时 workspace + repo 注册目录）已清理。
 
 ## 相关页面
 

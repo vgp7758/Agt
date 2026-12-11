@@ -354,8 +354,14 @@ class InstanceHub:
                 # pid/last_active/started_at 全丢）。两种 mode 都恢复；subprocess 恢复后
                 # 探活：pid 已死 → 只留时间戳（managed=False 显示 offline 历史），
                 # pid 活着但桥未连 → 保留句柄等注册（online 判定仍走 ws）。
+                # ⚠️ 仅在句柄缺席时补（d.name not in self.instances）——运行期 scan
+                # 每次 /api/instances 轮询都跑（页面 3s），无条件壳覆写会丢活句柄的
+                # ws/hello/proc/ready：2026-12-11 comfy 两连 offline 实锤——hello 注册
+                # 信号落进壳句柄，start 轮询苦等原句柄永远不置位，超时后把桥接完好的
+                # 活实例 terminate（120s 版杀一次、600s 版又杀一次）。恢复语义只属于
+                # 启动时刻（instances 为空）。
                 st = state.get(d.name) or {}
-                if st.get("mode"):
+                if st.get("mode") and d.name not in self.instances:
                     h = InstanceHandle(repo=d.name, workspace=info.workspace,
                                        mode=st.get("mode"),
                                        pid=st.get("pid"), port=st.get("port"),

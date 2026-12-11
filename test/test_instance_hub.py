@@ -251,6 +251,34 @@ def test_start_stop_status(env):
         assert hub.status(repo)["managed"] is False
     srv.submit(scenario(), timeout=90)
 
+def test_scan_never_clobbers_live_handles(env):
+    """scan 覆写活句柄回归（comfy 两连 offline 实锤 2026-12-11）：
+    /api/instances 每次轮询都 scan——若 scan 无条件用 state 壳句柄覆写 instances，
+    活句柄的 ws/hello/proc/ready 全丢：hello 注册信号落进壳、start 轮询等原句柄
+    永远不置位、超时后把桥接完好的活实例杀掉。恢复语义只属于启动时刻。"""
+    hub, srv = env["hub"], env["srv"]
+    repo = env["key1"]
+
+    async def scenario():
+        h1 = await hub.start_instance(repo, timeout=30)
+        assert h1.online and h1.pid
+        # state.json 已被 spawn/hello 的 _save_state 写入本条目
+        st = json.loads((env["tmp"] / "hub" / "state.json").read_text(encoding="utf-8"))
+        assert st[repo]["pid"] == h1.pid and st[repo]["mode"] == "subprocess"
+        hub.scan()                      # 模拟页面 3s 轮询触发的 scan
+        assert hub.instances.get(repo) is h1, "scan 覆写了活句柄！"
+        assert hub.status(repo)["online"] is True
+        assert hub.status(repo)["pid"] == h1.pid
+        # 启动时刻恢复语义仍然工作：instances 清空后 scan 应从 state 补壳
+        hub.instances.clear()
+        hub.scan()
+        h2 = hub.instances.get(repo)
+        assert h2 is not None and h2.pid == h1.pid and h2.proc is None
+        assert hub.status(repo)["managed"] is False or h2.ws is None  # 壳：未桥接
+        await hub.stop_instance(repo)
+    srv.submit(scenario(), timeout=60)
+
+
 def test_start_early_death_detection(env, tmp_path):
     """进程装配中死亡 → 轮询 <1s 级提前报错（不等满超时）。
     教训 2026-12-11（comfy 实锤）：旧实现单次 wait_for(120s) 一刀切——重仓库冷装配

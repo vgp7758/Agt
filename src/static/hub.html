@@ -8,15 +8,27 @@
   :root{--bg:#0f1420;--card:#171e2e;--line:#2a3550;--txt:#dfe6f3;--dim:#8b98b5;--acc:#4f8cff;--ok:#38c76f;--warn:#f5a623;--err:#ff5d5d;}
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
-  header{padding:14px 22px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+  header{padding:12px 22px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
   header h1{font-size:18px;margin:0}
   header .sub{color:var(--dim);font-size:12px}
-  #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px;padding:18px 22px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-  .card h2{font-size:15px;margin:0 0 4px;word-break:break-all}
-  .card .ws{color:var(--dim);font-size:12px;word-break:break-all;margin-bottom:8px}
-  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
-  .dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:var(--dim)}
+  /* 双栏：左 repo 列表 + 右历史预览主区（用户裁定 2026-12-11 参考截图布局） */
+  #layout{display:flex;height:calc(100vh - 51px);padding-bottom:58px}
+  #side{width:390px;min-width:320px;overflow-y:auto;border-right:1px solid var(--line);padding:12px}
+  #main{flex:1;display:flex;flex-direction:column;min-width:0}
+  #mainHead{padding:10px 18px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  #mainHead h3{margin:0;font-size:15px;word-break:break-all}
+  #pvBody{flex:1;overflow-y:auto;padding:12px 18px}
+  /* 侧列 repo 卡片（紧凑，右侧上下双按钮） */
+  .item{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;cursor:pointer;display:grid;grid-template-columns:1fr auto;gap:2px 12px}
+  .item:hover{border-color:var(--acc)}
+  .item.sel{border-color:var(--ok);box-shadow:0 0 0 1px var(--ok)}
+  .item h2{font-size:14px;margin:0;word-break:break-all;display:flex;align-items:center;gap:8px;grid-column:1}
+  .item .ws{color:var(--dim);font-size:12px;word-break:break-all;grid-column:1}
+  .item .kv{color:var(--dim);font-size:12px;grid-column:1}
+  .item .btns{grid-column:2;grid-row:1/span 4;display:flex;flex-direction:column;gap:6px;justify-content:center}
+  .item .btns button{min-width:86px}
+  .item .msg{grid-column:1/-1;font-size:12px;min-height:0;word-break:break-all}
+  .dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:var(--dim);flex:none}
   .dot.on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
   .dot.warn{background:var(--warn)}
   .kv{color:var(--dim);font-size:12px}
@@ -26,15 +38,15 @@
   button:disabled{opacity:.45;cursor:not-allowed}
   a{color:var(--acc);text-decoration:none;font-size:13px}
   a:hover{text-decoration:underline}
-  .msg{font-size:12px;min-height:18px;margin-top:4px;word-break:break-all}
+  .msg{font-size:12px;min-height:18px;word-break:break-all}
   .msg.err{color:var(--err)}.msg.ok{color:var(--ok)}
-  /* 会话/历史弹层 */
+  /* 会话选择弹层（切换会话用；历史预览本体已进右侧主区） */
   #overlay{position:fixed;inset:0;background:rgba(5,8,15,.72);display:none;z-index:50}
   #overlay.show{display:flex;align-items:center;justify-content:center}
-  #modal{background:var(--card);border:1px solid var(--line);border-radius:10px;width:min(860px,94vw);max-height:86vh;display:flex;flex-direction:column}
+  #modal{background:var(--card);border:1px solid var(--line);border-radius:10px;width:min(680px,94vw);max-height:70vh;display:flex;flex-direction:column}
   #modal header{border-bottom:1px solid var(--line);padding:10px 16px}
   #modal header h3{margin:0;font-size:15px;flex:1}
-  #modal .body{overflow:auto;padding:12px 16px}
+  #modal .body{overflow:auto;padding:8px 14px}
   .sess{border-bottom:1px solid var(--line);padding:8px 4px;display:flex;gap:10px;align-items:center;cursor:pointer}
   .sess:hover{background:#1d2740}
   .sess .nm{flex:1;word-break:break-all}
@@ -44,14 +56,15 @@
   .turn .a{white-space:pre-wrap;word-break:break-all;margin-top:6px}
   .turn .steps{color:var(--dim);font-size:12px;margin-top:4px}
   .loading{color:var(--warn);padding:12px}
-  /* 底部 dock：左大按钮新建工作区，右发送栏 */
-  #dock{position:fixed;left:0;right:0;bottom:0;background:#131a2a;border-top:1px solid var(--line);padding:10px 22px;display:flex;gap:14px;align-items:center;z-index:40}
+  /* 底部 dock：左大按钮新建工作区，右发送栏（发送目标=左侧选中 repo） */
+  #dock{position:fixed;left:0;right:0;bottom:0;background:#131a2a;border-top:1px solid var(--line);padding:10px 16px;display:flex;gap:14px;align-items:center;z-index:40}
   #newWsBtn{background:#2563eb;color:#fff;border:none;border-radius:8px;padding:11px 26px;font-size:15px;font-weight:600;cursor:pointer;white-space:nowrap;letter-spacing:2px}
   #newWsBtn:hover{background:#1d4ed8}
   #newWsBtn:disabled{opacity:.55;cursor:wait}
-  #sendRepo{background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px;max-width:220px}
+  #sendTarget{color:var(--dim);font-size:12px;max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
   #sendText{flex:1;background:#0d1322;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
-  #sendBtn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 18px;cursor:pointer;white-space:nowrap}
+  #sendText:disabled{opacity:.4}
+  #sendBtn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 22px;cursor:pointer;white-space:nowrap;font-size:14px}
 </style>
 </head>
 <body>
@@ -59,9 +72,22 @@
   <h1>🏠 实例 Hub</h1>
   <span class="sub" id="hubSub">机器级单例 · 子进程无端口形态 · 加载中…</span>
   <span style="flex:1"></span>
-  <span class="sub">启停全手动，无 idle 回收 · P1：管理端点桥接待办</span>
+  <span class="sub">启停全手动，无 idle 回收 · 点左侧卡片选中 → 右侧预览历史 / 底部发消息</span>
 </header>
-<div id="grid"></div>
+
+<div id="layout">
+  <div id="side"></div>
+  <div id="main">
+    <div id="mainHead">
+      <h3 id="pvTitle">选择左侧 repo 查看历史预览</h3>
+      <span class="kv" id="pvMeta"></span>
+      <span style="flex:1"></span>
+      <button id="btnSessions" disabled>🗂 切换会话</button>
+      <a id="pvOpen" href="#" target="_blank" style="display:none">打开实例页面 ↗</a>
+    </div>
+    <div id="pvBody"><div class="loading">左侧点一张卡片，这里显示它的最近会话历史。</div></div>
+  </div>
+</div>
 
 <div id="overlay">
   <div id="modal">
@@ -72,54 +98,63 @@
 
 <div id="dock">
   <button id="newWsBtn" title="弹系统文件夹选择器，选定目录即开新实例页">新 工 作 区 ↗</button>
-  <select id="sendRepo" title="激活已有 repo"></select>
-  <input id="sendText" placeholder="给选中 repo 的实例发消息（离线将自动唤醒，轻仓库约 30s、重仓库冷装配可达 2-5 分钟）…" />
-  <button id="sendBtn">发送并唤醒</button>
+  <span id="sendTarget">未选中 repo</span>
+  <input id="sendText" placeholder="给选中的 repo 发消息（离线将自动唤醒，轻仓库约 30s、重仓库冷装配可达 2-5 分钟）…" disabled />
+  <button id="sendBtn" disabled>发 送</button>
 </div>
 
 <script>
 const $ = s => document.querySelector(s);
 let INST = [];
+let SEL = localStorage.getItem('hub_sel') || '';   // 当前选中 repo（发送目标 + 预览对象）
 
 function fmtTs(t){ if(!t) return '—'; try{ return new Date(t*1000).toLocaleString('zh-CN',{hour12:false}); }catch(e){ return '—'; } }
 function fmtAgo(t){ if(!t) return '—'; const s=Math.max(0,Date.now()/1000-t);
   if(s<60) return Math.floor(s)+'秒前'; if(s<3600) return Math.floor(s/60)+'分钟前';
   if(s<86400) return Math.floor(s/3600)+'小时前'; return Math.floor(s/86400)+'天前'; }
+function esc(s){ return String(s??'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function escAttr(s){ return esc(s).replace(/'/g,'&#39;'); }
+function inst(repo){ return INST.find(i=>i.repo===repo); }
 
 async function refresh(){
   try{
     const r = await fetch('/api/instances'); const d = await r.json();
-    INST = d.instances || [];
+    INST = (d.instances||[]).slice().sort((a,b)=>(b.last_active||0)-(a.last_active||0));
     $('#hubSub').textContent = `端口 ${d.hub?d.hub.port:'?'} · 启动于 ${fmtTs(d.hub?d.hub.started_at:0)} · ${INST.length} 个 repo`;
-    render(); fillRepoSel();
+    // 选中项失效（repo 消失）→ 回退最近活跃
+    if(SEL && !inst(SEL)) SEL = '';
+    if(!SEL && INST.length) selectRepo(INST[0].repo, {silent:true});
+    renderSide(); syncTarget();
   }catch(e){ $('#hubSub').textContent = '⚠️ /api/instances 拉取失败：'+e; }
 }
 
-function render(){
-  const g = $('#grid'); g.innerHTML = '';
+/* ---------- 左列：repo 卡片（点击选中 → 右侧历史预览） ---------- */
+function renderSide(){
+  const g = $('#side'); g.innerHTML = '';
   if(!INST.length){ g.innerHTML = '<div class="card">repos 根下暂无实例目录。</div>'; return; }
   for(const it of INST){
-    const card = document.createElement('div'); card.className='card';
+    const el = document.createElement('div');
+    el.className = 'item' + (it.repo===SEL ? ' sel' : '');
     const online = it.online, alive = it.alive;
     const dotCls = online ? 'on' : (alive ? 'warn' : '');
+    const stTxt = online ? 'online' : (alive ? 'offlin…' : 'offline');
     const modeTag = it.mode==='manual' ? '（手工 HTTP 登记）' : (it.mode==='subprocess' ? '（hub 子进程）' : '');
-    card.innerHTML = `
-      <h2><span class="dot ${dotCls}"></span> ${it.repo} ${online?'🟢 online':(alive?'🟡 进程在/桥未连':'⚪ offline')}</h2>
-      <div class="ws">${it.workspace||'⚠️ workspace 不可解析'}${it.projects&&it.projects.length?' · 项目组: '+it.projects.join(','):''}</div>
+    el.innerHTML = `
+      <h2><span class="dot ${dotCls}"></span> ${esc(it.repo)}${online?'':' <span style="color:var(--dim);font-size:12px">'+stTxt+'</span>'}</h2>
+      <div class="ws">${esc(it.workspace||'⚠️ workspace 不可解析')}</div>
       <div class="kv">pid ${it.pid||'—'} · 内存 ${it.mem_mb||0}MB · 模型 ${it.model||'—'} · v${it.version||'—'}${modeTag}</div>
       <div class="kv">启动 ${fmtTs(it.started_at)} · 最近活跃 ${fmtAgo(it.last_active)}</div>
-      <div class="row">
+      <div class="btns">
         <button data-act="start" ${online?'disabled':''}>▶ 启动</button>
         <button data-act="stop" ${(!it.managed||(!alive&&!online))?'disabled':''} class="danger">⏹ 停止</button>
-        <button data-act="sessions">🗂 会话</button>
-        <a href="/${encodeURIComponent(it.repo)}/" target="_blank">打开实例页面 ↗</a>
       </div>
       <div class="msg" data-msg></div>`;
-    card.querySelectorAll('button').forEach(b=>{
-      b.onclick = async ()=>{
-        const msgEl = card.querySelector('[data-msg]'); msgEl.textContent=''; msgEl.className='msg';
+    el.onclick = ()=> selectRepo(it.repo);
+    el.querySelectorAll('button').forEach(b=>{
+      b.onclick = async (ev)=>{
+        ev.stopPropagation();                       // 不触发卡片选中
+        const msgEl = el.querySelector('[data-msg]'); msgEl.textContent=''; msgEl.className='msg';
         const act = b.dataset.act;
-        if(act==='sessions'){ openSessions(it.repo); return; }
         b.disabled = true;
         try{
           const r = await fetch(`/api/instances/${encodeURIComponent(it.repo)}/${act}`,{method:'POST'});
@@ -130,19 +165,71 @@ function render(){
         b.disabled = false; refresh();
       };
     });
-    g.appendChild(card);
+    g.appendChild(el);
   }
 }
 
-function fillRepoSel(){
-  const sel = $('#sendRepo'); const cur = sel.value;
-  sel.innerHTML = INST.map(i=>`<option value="${i.repo}">${i.repo}${i.online?' 🟢':''}</option>`).join('');
-  if(cur && [...sel.options].some(o=>o.value===cur)) sel.value = cur;
+function selectRepo(repo, opts={}){
+  if(SEL !== repo){
+    SEL = repo; localStorage.setItem('hub_sel', repo);
+    renderSide(); syncTarget();
+  }
+  $('#btnSessions').disabled = false;
+  $('#pvOpen').style.display = '';
+  $('#pvOpen').href = '/' + encodeURIComponent(repo) + '/';
+  loadPreview(repo);
+  if(!opts.silent) refresh();
 }
 
-/* ---------- 会话列表 / 历史预览 ---------- */
+/* ---------- 右侧主区：历史预览（选中 repo 的最近会话） ---------- */
+async function loadPreview(repo){
+  $('#pvTitle').textContent = `历史预览 · ${repo}`;
+  syncHeadState(repo);
+  $('#pvBody').innerHTML = '<div class="loading">拉取会话列表…</div>';
+  try{
+    const r = await fetch('/api/sessions?repo='+encodeURIComponent(repo)); const d = await r.json();
+    const names = d.names||[];
+    if(!names.length){
+      $('#pvBody').innerHTML = '<div class="loading">（暂无会话）——在底部发送第一条消息即在该 workspace 拉起 agent 会话。</div>';
+      $('#pvMeta').textContent = '';
+      return;
+    }
+    names.sort((a,b)=>(b.created_at||0)-(a.created_at||0));   // 最近会话优先
+    loadHistory(repo, names[0].id);
+  }catch(e){ $('#pvBody').innerHTML = '<div class="loading">❌ '+e+'</div>'; }
+}
+
+function syncHeadState(repo){
+  const it = inst(repo);
+  $('#pvMeta').textContent = it
+    ? `${it.online?'🟢 online':(it.alive?'🟡 进程在/桥未连':'⚪ offline')} · ${it.workspace||''}`
+    : '';
+}
+
+async function loadHistory(repo, sid){
+  $('#pvTitle').textContent = `历史预览 · ${repo} / ${sid}`;
+  $('#pvBody').innerHTML = '<div class="loading">离线渲染中…（冷读大会话可能需十几秒）</div>';
+  try{
+    const url = '/api/history?repo='+encodeURIComponent(repo)+(sid?'&session='+encodeURIComponent(sid):'');
+    const r = await fetch(url); const d = await r.json();
+    if(d.error){ $('#pvBody').innerHTML = '<div class="loading">❌ '+esc(d.error)+'</div>'; return; }
+    const turns = d.turns||[];
+    if(!turns.length){ $('#pvBody').innerHTML = '<div class="loading">（无轮次）</div>'; return; }
+    $('#pvBody').innerHTML = `<div class="kv">共 ${d.total_turns} 轮，本次渲染 ${turns.length} 轮（起点 ${d.expand_from}）</div>` +
+      turns.map(t=>`
+      <div class="turn">
+        <div class="kv">第 ${t.turn} 轮</div>
+        <div class="u">👤 ${esc(t.user||'')}</div>
+        ${(t.steps||[]).length?`<div class="steps">🔧 ${t.steps.length} 步（hub 预览不展开工具细节）</div>`:''}
+        <div class="a">🤖 ${esc((t.answer||'').slice(0,2000))}${(t.answer||'').length>2000?' …':''}</div>
+      </div>`).join('');
+  }catch(e){ $('#pvBody').innerHTML = '<div class="loading">❌ '+e+'</div>'; }
+}
+
+/* ---------- 会话选择弹层（切换会话） ---------- */
 function closeModal(){ $('#overlay').classList.remove('show'); }
 $('#overlay').addEventListener('click', e=>{ if(e.target.id==='overlay') closeModal(); });
+$('#btnSessions').addEventListener('click', ()=>{ if(SEL) openSessions(SEL); });
 
 async function openSessions(repo){
   $('#mTitle').textContent = `会话 · ${repo}`;
@@ -152,65 +239,63 @@ async function openSessions(repo){
     const r = await fetch('/api/sessions?repo='+encodeURIComponent(repo)); const d = await r.json();
     const names = d.names||[];
     if(!names.length){ $('#mBody').innerHTML = '<div class="loading">暂无会话。</div>'; return; }
-    $('#mBody').innerHTML = names.map((s,i)=>`
+    names.sort((a,b)=>(b.created_at||0)-(a.created_at||0));
+    $('#mBody').innerHTML = names.map(s=>`
       <div class="sess" data-sid="${escAttr(s.id)}">
         <span class="nm">${esc(s.name)}${s.branch?' 🔀':''}</span>
         <span class="meta">${s.turns} 轮 · ${fmtTs(s.created_at)}</span>
         <button>预览历史</button>
       </div>`).join('');
     $('#mBody').querySelectorAll('.sess').forEach(el=>{
-      el.onclick = ()=> openHistory(repo, el.dataset.sid);
+      el.onclick = ()=>{ closeModal(); loadHistory(repo, el.dataset.sid); };
     });
   }catch(e){ $('#mBody').innerHTML = '<div class="loading">❌ '+e+'</div>'; }
 }
 
-async function openHistory(repo, sid){
-  $('#mTitle').textContent = `历史预览 · ${repo}${sid?' / '+sid:''}`;
-  $('#mBody').innerHTML = '<div class="loading">离线渲染中…（冷读大会话可能需十几秒）</div>';
-  try{
-    const url = '/api/history?repo='+encodeURIComponent(repo)+(sid?'&session='+encodeURIComponent(sid):'');
-    const r = await fetch(url); const d = await r.json();
-    if(d.error){ $('#mBody').innerHTML = '<div class="loading">❌ '+esc(d.error)+'</div>'; return; }
-    const turns = d.turns||[];
-    if(!turns.length){ $('#mBody').innerHTML = '<div class="loading">（无轮次）</div>'; return; }
-    $('#mBody').innerHTML = `<div class="kv">共 ${d.total_turns} 轮，本次渲染 ${turns.length} 轮（起点 ${d.expand_from}）</div>` +
-      turns.map(t=>`
-      <div class="turn">
-        <div class="kv">第 ${t.turn} 轮</div>
-        <div class="u">👤 ${esc(t.user||'')}</div>
-        ${(t.steps||[]).length?`<div class="steps">🔧 ${t.steps.length} 步（hub 预览不展开工具细节）</div>`:''}
-        <div class="a">🤖 ${esc((t.answer||'').slice(0,2000))}${(t.answer||'').length>2000?' …':''}</div>
-      </div>`).join('');
-  }catch(e){ $('#mBody').innerHTML = '<div class="loading">❌ '+e+'</div>'; }
+/* ---------- 底部 dock：发送给选中 repo ---------- */
+function syncTarget(){
+  const t = $('#sendTarget');
+  if(SEL){
+    const it = inst(SEL);
+    t.textContent = `→ ${SEL}${it?(it.online?' 🟢':' ⚪'):''}`;
+    $('#sendText').disabled = false; $('#sendBtn').disabled = false;
+  }else{
+    t.textContent = '未选中 repo';
+    $('#sendText').disabled = true; $('#sendBtn').disabled = true;
+  }
 }
 
-function esc(s){ return String(s??'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function escAttr(s){ return esc(s).replace(/'/g,'&#39;'); }
-
-/* ---------- 激活发消息 ---------- */
 async function sendMsg(){
-  const repo = $('#sendRepo').value; const text = $('#sendText').value.trim();
+  const repo = SEL; const text = $('#sendText').value.trim();
   if(!repo||!text) return;
   $('#sendBtn').disabled = true; $('#sendText').value='';
   try{
     const r = await fetch(`/api/instances/${encodeURIComponent(repo)}/message`,{method:'POST',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})});
     const d = await r.json();
-    alert((d.ok?'✅ ':'❌ ')+(d.msg||d.error||JSON.stringify(d)));
+    if(d.ok){
+      // 发送成功：打开该 repo 的实例页（截图流程：dock 发送 → 实例页跑起来）
+      window.open('/' + encodeURIComponent(repo) + '/', '_blank');
+    }else{
+      alert('❌ '+(d.msg||d.error||JSON.stringify(d)));
+    }
   }catch(e){ alert('❌ '+e); }
   $('#sendBtn').disabled = false; refresh();
 }
 $('#sendBtn').addEventListener('click', sendMsg);
 $('#sendText').addEventListener('keydown', e=>{ if(e.key==='Enter') sendMsg(); });
 
-/* ---------- 新建工作区（原生文件夹选择器，用户裁定 2026-12-11 参考截图布局） ---------- */
+/* ---------- 新建工作区（原生文件夹选择器） ---------- */
 async function createWs(){
   const btn = $('#newWsBtn'); btn.disabled = true; btn.textContent = '选择目录中…';
   try{
     const r = await fetch('/api/repo_pick', {method:'POST',
       headers:{'Content-Type':'application/json'}, body:'{}'});
     const d = await r.json();
-    if(d.ok){ window.open(d.url, '_blank'); refresh(); }
+    if(d.ok){
+      window.open(d.url, '_blank'); refresh();
+      selectRepo(d.repo, {silent:true});      // 新 repo 直接选中
+    }
     else if(d.cancelled){ /* 用户取消，静默 */ }
     else if(d.error && /对话框|启动失败|异常/.test(d.error)){
       // 原生对话框起不动（如无桌面会话）→ 退回手填路径
@@ -226,7 +311,10 @@ async function createWsManual(p){
     const r = await fetch('/api/repo_create', {method:'POST',
       headers:{'Content-Type':'application/json'}, body: JSON.stringify({workspace:p})});
     const d = await r.json();
-    if(d.ok){ window.open(d.url, '_blank'); refresh(); }
+    if(d.ok){
+      window.open(d.url, '_blank'); refresh();
+      selectRepo(d.repo, {silent:true});
+    }
     else alert('❌ ' + (d.error || ('创建失败 HTTP ' + r.status)));
   }catch(e){ alert('❌ ' + e); }
 }

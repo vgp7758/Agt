@@ -34,6 +34,23 @@ try:
 except Exception:
     pass
 
+
+def _early_workspace():
+    """--workspace <path>：hub 子进程拉起形态（p_a5937f79）——在任何重量级 import 之前
+    chdir 到目标 workspace。real_tools.WORKSPACE / session.REPOS_DIR / config 等都在
+    import 期快照路径，晚 chdir 就全指错了。失败静默（保持 cwd，后续正常报错）。"""
+    try:
+        a = sys.argv[1:]
+        if "--workspace" in a:
+            i = a.index("--workspace")
+            if i + 1 < len(a):
+                os.chdir(a[i + 1])
+    except OSError:
+        pass
+
+
+_early_workspace()
+
 import config
 from agent import Agent
 from agent_config import SKILL_TOOLS, load_rules, agents_summary, seed_default_agents, seed_default_skills
@@ -999,6 +1016,206 @@ def web_main(port=None):
         mcp_mgr.shutdown()
 
 
+def hub_main(hub_url: str):
+    """agt --hub ws://127.0.0.1:9100/ws/instance/<fixed-dir> —— 实例 Hub headless 形态
+    （p_a5937f79 步骤 3）：不绑定 HTTP server，agent 主循环照常跑；事件经注册 WS 发 hub；
+    hub→实例 send_message/rpc 转 _handle_user_input（与 HTTP 模式同一套 handler——
+    server.py transport 层抽离共用，杜绝双实现漂移）；shutdown 优雅退出；断连 5s 重连。
+    由 hub subprocess 拉起（cwd=workspace，--workspace 已在模块顶部早期 chdir）。"""
+    import asyncio as _asio
+    _ensure_utf8_stdout()
+    # ---- 同步装配段（与 web_main 同款，唯独不 start_server / 不开浏览器 / 不跑渲染环）----
+    mcp_mgr = MCPManager()
+    mcp_mgr.connect_from_config(str(WORKSPACE / ".mcp.json"))
+    mcp_mgr.connect_from_config(str(config.config_file("mcp.json")))
+
+    def _on_event(e):
+        # hub 模式：_broadcast 无 _clients → 经 set_bridge_sink 注入的 sink 上行 hub 注册 WS
+        from server import broadcast
+        broadcast(e)
+
+    agent = build_agent(mcp_mgr, on_event=_on_event, verbose=False, workspace=WORKSPACE)
+    print(f"[hub-mode] 当前模型：{agent.model_name}  (工具 {len(list(agent.tools))} 个)")
+    work_q: "queue.Queue" = queue.Queue()
+    registry = build_default_registry()
+    state: dict = {"busy": False, "started": 0.0, "desc": "", "kind": None}
+    # server 注入态（与 start_server 相同的全局）：_handle_user_input 复用它们
+    import server as _srv
+    _srv._agent = agent
+    _srv._work_q = work_q
+    _srv._mcp_mgr = mcp_mgr
+    _srv._state = state
+    _srv._workspace = WORKSPACE
+    agent._work_q = work_q
+    _install_signal_handlers(agent, work_q)
+    # inbox → work_q 后台泵（与 web 模式同款）
+    threading.Thread(target=_make_inbox_pump(agent, work_q, state), daemon=True).start()
+    # worker 线程：串行消费 work_q 跑 agent.run
+    worker = threading.Thread(target=_worker, args=(agent, work_q, registry, state), daemon=True)
+    worker.start()
+
+    # ---- 桥接段（asyncio：注册 WS + 事件上行 + rpc 下行）----
+    holder = {"q": None}          # 当前连接的出站事件队列（重连换新的；断连期事件丢弃——hub 侧同步标 offline）
+    loop = None
+
+    def _sink(ev):
+        q = holder["q"]
+        if q is not None:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, ev)
+            except Exception:
+                pass
+
+    _srv.set_bridge_sink(_sink)
+
+    async def _run_bridge(stop_evt):
+        import aiohttp
+        import json as _json
+        from session import _repo_key
+        repo = _repo_key(WORKSPACE)
+        try:
+            from paths import VERSION as _ver
+        except Exception:
+            _ver = ""
+        models_view = [{"name": n, "desc": m.get("desc", ""), "base_url": m.get("base_url", "")}
+                       for n, m in (config.MODELS or {}).items()]
+        first_run = not config.MODELS
+        page_clients: dict = {}   # page_id → client dict（{"target": "_main_"}，跨帧持久——switch_agent 改它）
+
+        async with aiohttp.ClientSession() as sess:
+            while not stop_evt.is_set():
+                ws = None
+                try:
+                    async with sess.ws_connect(hub_url, heartbeat=30) as ws:
+                        holder["q"] = _asio.Queue()
+                        q = holder["q"]
+                        send_lock = _asio.Lock()
+
+                        async def ws_send(obj):
+                            async with send_lock:
+                                await ws.send_json(obj)
+
+                        async def ws_send_safe(obj):
+                            try:
+                                await ws_send(obj)
+                            except Exception:
+                                pass
+
+                        await ws_send({"type": "hello", "repo": repo,
+                                       "workspace": str(Path(WORKSPACE).resolve()),
+                                       "pid": os.getpid(), "version": _ver,
+                                       "model": agent.model_name or "",
+                                       "models": models_view, "first_run": first_run})
+                        print(f"[hub-mode] ✅ 已连接 hub 并注册：{hub_url}（repo {repo}）")
+
+                        class _BridgeWSAdapter:
+                            """_send(ws, obj) 兼容适配器：_handle_user_input 产出的事件对象
+                            经 rpc_resp 上行 hub（hub 定向回发发起页面）。"""
+                            def __init__(self, rid):
+                                self._rid = rid
+
+                            async def send_text(self, s):
+                                try:
+                                    obj = _json.loads(s)
+                                except Exception:
+                                    obj = {"type": "system", "text": str(s)}
+                                await ws_send_safe({"type": "rpc_resp", "rid": self._rid, "ev": obj})
+
+                        async def dispatch_rpc(rid, raw, page_id):
+                            client = page_clients.setdefault(int(page_id or 0), {"target": "_main_"})
+                            adapter = _BridgeWSAdapter(rid)
+                            try:
+                                await _srv._handle_user_input(adapter, agent, raw, None,
+                                                              _asio.get_running_loop(), registry, client)
+                            except Exception as e:
+                                await ws_send_safe({"type": "rpc_resp", "rid": rid, "ev": {
+                                    "type": "system",
+                                    "text": f"⚠️ 消息处理异常（{type(e).__name__}: {str(e)[:120]}）"}})
+
+                        async def writer():
+                            # 出站事件泵：sink 队列 → hub（断连/停机即退）
+                            while not stop_evt.is_set():
+                                try:
+                                    ev = await _asio.wait_for(q.get(), timeout=1.0)
+                                except _asio.TimeoutError:
+                                    continue
+                                try:
+                                    await ws_send({"type": "event", "ev": ev})
+                                except Exception:
+                                    return
+
+                        async def reader():
+                            async for m in ws:
+                                if m.type != aiohttp.WSMsgType.TEXT:
+                                    break
+                                try:
+                                    d = _json.loads(m.data)
+                                except Exception:
+                                    continue
+                                t = d.get("type")
+                                if t == "send_message":
+                                    text = str(d.get("text") or "")
+                                    imgs = d.get("images") or []
+                                    frame = _json.dumps({"text": text, "images": imgs},
+                                                        ensure_ascii=False) if imgs else text
+                                    await dispatch_rpc(f"s{d.get('page_id', 0)}", frame,
+                                                       d.get("page_id") or 0)
+                                elif t == "rpc":
+                                    await dispatch_rpc(d.get("rid", ""), d.get("raw", ""),
+                                                       d.get("page_id") or 0)
+                                elif t == "shutdown":
+                                    print("[hub-mode] ⏹ 收到 hub shutdown——优雅退出")
+                                    stop_evt.set()
+                                    break
+                                elif t == "ping":
+                                    await ws_send_safe({"type": "pong"})
+
+                        await _asio.gather(reader(), writer())
+                except Exception as e:
+                    if stop_evt.is_set():
+                        break
+                    print(f"[hub-mode] ⚠️ 桥断开（{type(e).__name__}: {e}）——5s 后重连")
+                finally:
+                    holder["q"] = None
+                if stop_evt.is_set():
+                    break
+                await _asio.sleep(5)
+
+    async def _main_async():
+        stop_evt = _asio.Event()
+
+        async def _watch_stop():
+            # Ctrl+C / shutdown 消息 → stop_evt（KeyboardInterrupt 由 _main_async 兜）
+            while not stop_evt.is_set():
+                await _asio.sleep(0.5)
+
+        try:
+            await _run_bridge(stop_evt)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_evt.set()
+
+    print(f"[hub-mode] 启动桥连接：{hub_url}（Ctrl+C 退出）")
+    try:
+        _asio.run(_main_async())
+    except KeyboardInterrupt:
+        print("\n[hub-mode] ⏹ KeyboardInterrupt——优雅退出")
+    finally:
+        _srv.set_bridge_sink(None)
+        work_q.put(None)
+        if worker.is_alive():
+            worker.join(timeout=5)
+        try:
+            agent.shutdown()
+        except Exception:
+            pass
+        try:
+            mcp_mgr.shutdown()
+        except Exception:
+            pass
+
+
 def _early_argv():
     """agt / agt-web 的 --help / --version 支持。新环境探索的 agent 常试 `agt --help`
     获取能力概貌（README 上手指引也指向这里）——打印后退出，不进交互。"""
@@ -1017,6 +1234,7 @@ def _early_argv():
         print("  agt          交互式 CLI 模式（终端对话；进入后 /help 查看全部命令）")
         print("  agt-web      WebUI 服务（浏览器/手机访问；--port 指定端口，默认 8000）")
         print("  agt-web --dashboard [端口]  多实例统一看板（状态/启停/拉线/互动流；默认 9100）")
+        print("  agt hub [--port 9100]   实例 Hub（子进程无端口形态：页面↔agent 全权转发 + 启停管理 + 离线历史）")
         print()
         print("  两端通用：--resume [名字]  启动即自动恢复 session（无值=本 repo 最近活跃；")
         print("            默认不自动恢复，新开对话）")
@@ -1041,12 +1259,25 @@ def _early_argv():
 
 def main():
     import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "hub":
+        from instance_hub import run_cli
+        sys.exit(run_cli(sys.argv[2:]))   # agt hub [--port 9100]：实例 Hub 常驻管理（p_a5937f79）
     if len(sys.argv) > 1 and sys.argv[1] == "mcp":
         from mcp_client import run_mcp_cli
         sys.exit(run_mcp_cli(sys.argv[2:]))   # agt mcp add|list|remove|get（用户提案 2026-10-11）
     if len(sys.argv) > 1 and sys.argv[1] == "plugin":
         from plugins import run_plugin_cli
         sys.exit(run_plugin_cli(sys.argv[2:]))   # agt plugin list|enable|disable|install|remove
+    if "--hub" in sys.argv[1:]:
+        # 实例 Hub headless 形态（hub subprocess 拉起）：--hub ws://127.0.0.1:9100/ws/instance/<fixed-dir>
+        a = sys.argv[1:]
+        i = a.index("--hub")
+        url = a[i + 1] if i + 1 < len(a) and not a[i + 1].startswith("--") else ""
+        if not url:
+            print("❌ --hub 需要注册 WS URL，如：agt --hub ws://127.0.0.1:9100/ws/instance/<fixed-dir>")
+            sys.exit(2)
+        hub_main(url)
+        sys.exit(0)
     _early_argv()
     _apply_resume_arg(sys.argv[1:], WORKSPACE)   # --resume [名字]：CLI 同款（与 agt-web 行为一致）
     _ensure_utf8_stdout()

@@ -1,0 +1,1025 @@
+"""instance_hub.py —— 机器级实例 Hub（子进程无端口形态，spec s_3b733ff5 / p_a5937f79）。
+
+用户裁定 2026-12-11·第三版：机器级单例 hub（默认 0.0.0.0:9100，唯一监听端口）以
+子进程形态管理各 repo 的 agt 实例：
+  - 实例不再各自绑定端口——由 hub subprocess 拉起，实例以 "hub 连接模式"（chat.py --hub）
+    启动，出站 WS 连 hub 注册身份；页面↔hub 走 HTTP/WS，hub↔实例走注册 WS 双向转发。
+  - 消息激活：web 向某 repo 发消息时 hub 才拉起对应实例子进程并转发消息。
+  - 不自动杀：实例启停全手动（hub 管理页 / CLI），无 idle 回收。
+  - 离线历史：hub 直接从 events.jsonl + render_chars.db 渲染会话历史（实例没启动也能看）。
+
+============================ 桥协议（hub↔实例注册 WS） ============================
+端点：ws://<hub>:<port>/ws/instance/<fixed-dir>    （fixed-dir = session._repo_key(workspace)，
+      如 D:\\AI_Usings\\Agt → D--AI_Usings-Agt；实例出站连接并注册身份）
+
+实例 → hub（JSON 文本帧）：
+  {"type": "hello",     "repo": "<fixed-dir>", "workspace": "<abs path>",
+                        "pid": int, "version": "<agt 版本>",
+                        "model": "<当前模型名>", "models": [{name,desc,base_url}...],
+                        "first_run": bool, "page": int}
+      —— 连接后首帧（重连重发）。hub 据此把实例标 online 并唤醒等待者。
+  {"type": "event",     "ev": {...}}
+      —— agent 事件流（thinking/tool_call/answer/notice/approval_request/session_state/
+         session_history/...），**复用 server.py 现有事件 JSON 格式**，前端渲染零改动。
+         实例侧 server.set_bridge_sink 注入：_broadcast 的事件除 WS 客户端外全部经此上行。
+  {"type": "rpc_resp",  "rid": "<请求 id>", "ev": {...}}
+      —— 对 hub {"type":"rpc"} 的响应（_handle_user_input 经 _send 适配器产出的事件对象，
+         hub 只回发给发起该 rpc 的页面客户端）。
+  {"type": "ping"} / {"type": "pong"}   —— 30s 心跳（应用层，aiohttp WS 级 ping 之外的存活口径）。
+  {"type": "bye"}     —— 实例优雅退出预告（hub 随即清理，不再等进程退出回调）。
+
+hub → 实例：
+  {"type": "send_message", "text": str, "images": [dataURL...], "page_id": int}
+      —— 用户消息注入（hub 已确保实例 online）。实例侧转成 raw 帧走 _handle_user_input
+         （与页面 WS 文本同语义：忙闲路由/斜杠命令/@派活 全复用）。
+  {"type": "rpc",       "rid": str, "raw": str, "page_id": int}
+      —— 页面 WS 的 JSON action 帧原样分发（raw = 页面发来的原文）；响应经 rpc_resp 回。
+  {"type": "shutdown"} —— 优雅停机（实例走 work_q.put(None) + agent.shutdown 后退出）。
+  {"type": "ping"}      —— hub 心跳（实例回 pong）。
+
+页面 ↔ hub（同端口）：
+  WS /ws/page/<fixed-dir>      —— 页面 WS（index.html hub 形态 / hub.html）：
+      页面→hub：文本帧 = 发消息（实例离线则先激活拉起，冷启提示"正在唤醒…"）；
+                JSON action 帧 = 实例在线时经桥 rpc 转发；离线时 P0 离线子集
+                （list_sessions / current_history / expand_history 走离线 reader），
+                其余 action 回"暂不支持（实例未启动 / hub 形态）"系统提示。
+      hub→页面：实例事件原样转发（event 帧）+ hub 自有系统消息（激活/断连/离线提示）。
+  GET  /                       —— hub 管理页（static/hub.html）
+  GET  /<fixed-dir>/[path]     —— hub 代服务 src/static 页面（index.html 注入
+                                  window.__AGT_HUB__={repo,port} 形态标记，前端据此
+                                  走 hub WS + 离线历史；其余静态资源原样）
+  GET  /api/instances          —— 实例列表 + 状态（online/pid/alive/内存/最近活跃）
+  POST /api/instances/<id>/start|stop|message
+  POST /api/instances/<id>/register  —— 手工 HTTP 模式实例登记（只登记不重复拉起）
+  GET  /api/history?repo=X[&session=Y]  —— 离线历史渲染（Session.load + to_history，
+                                  与活实例同一份渲染代码；小 LRU ~3 session）
+  GET  /api/sessions?repo=X    —— 会话列表（离线可读）
+  其它 /api/*                  —— 501 {"error": "hub 形态不支持…"}（P1 管理端点桥接）
+
+注册表真源：扫 repos_root()（~/.agt/repos/*，目录名即 workspace 路径编码）+ _origin.txt
+（编码真值）+ state.json 持久化（~/.agt/hub/state.json：repo→pid/last_active/mode，无端口池）。
+并发安全：per-repo asyncio.Lock（同 repo 并发激活只拉一次）；拉起前探活（bridge online /
+proc 存活 / state.json pid）防重复。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from aiohttp import web, WSMsgType
+
+_SRC_DIR = Path(__file__).resolve().parent
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+DEFAULT_PORT = 9100
+_HIST_INITIAL = 60          # 与 server.py _HIST_INITIAL 对齐（历史初始渲染硬上限）
+_HIST_LRU_MAX = 3           # 离线历史小 LRU（~3 session）
+_START_TIMEOUT = 120        # 等 hello 注册超时（冷装配最坏 ~60s，留余量）
+_STOP_GRACE = 3             # shutdown 后等优雅退出的秒数
+STATIC_DIR = _SRC_DIR / "static"
+
+
+# ============================== 路径解析（轻量，不依赖 session 重模块） ==============================
+
+def agt_home() -> Path:
+    """~/.agt 数据根（paths.resolve_agt_home 同款逻辑、按调用时 env 现算——测试隔离友好）。"""
+    env = os.environ.get("AGT_HOME", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".agt"
+
+
+def repos_root() -> Path:
+    """repos 数据根（paths.repos_root 同款：settings.json repos_dir 优先，按调用时现算）。"""
+    try:
+        s = agt_home() / "settings.json"
+        if s.exists():
+            v = str((json.loads(s.read_text(encoding="utf-8")) or {}).get("repos_dir") or "").strip()
+            if v:
+                p = Path(v)
+                if p.is_absolute():
+                    p.mkdir(parents=True, exist_ok=True)
+                    return p
+    except Exception:
+        pass
+    return agt_home() / "repos"
+
+
+def encode_workspace(workspace) -> str:
+    """workspace 路径 → fixed-dir 目录名（与 session._repo_key 同规则）。"""
+    p = str(Path(workspace).resolve())
+    return p.replace("\\", "-").replace("/", "-").replace(":", "-")
+
+
+def decode_workspace(fixed_dir: str, base: Path | None = None) -> Path | None:
+    """fixed-dir 目录名 → workspace 路径。真值优先 _origin.txt；否则盘符启发式
+    （`X-...` → `X:\\` + 其余 '-'→'\\'；原路径含字面 '-' 时有歧义，仅作兜底）。"""
+    root = base if base is not None else repos_root()
+    d = root / fixed_dir
+    origin = d / "_origin.txt"
+    if origin.exists():
+        try:
+            cwd = origin.read_text(encoding="utf-8").strip()
+            if cwd and Path(cwd).exists():
+                return Path(cwd)
+        except Exception:
+            pass
+    m = re.match(r"^([A-Za-z])-(.+)$", fixed_dir)
+    if m:
+        try:
+            cand = Path(f"{m.group(1)}:\\") / m.group(2).replace("-", "\\")
+            if cand.exists():
+                return cand
+        except Exception:
+            pass
+    # POSIX 形态兜底（Linux/macOS 部署）：无盘符时按 '-'→'/' 猜不了，返回 None（只登记不拉起）
+    return None
+
+
+# ============================== 数据结构 ==============================
+
+@dataclass
+class RepoInfo:
+    repo: str                          # fixed-dir 目录名
+    dir: Path                          # repos_root/<repo>
+    workspace: Path | None = None      # 解码出的 workspace（None=不可解析）
+    projects: list = field(default_factory=list)   # .agent/projects.json 合并的项目组名
+
+
+@dataclass
+class InstanceHandle:
+    repo: str
+    workspace: Path | None
+    mode: str = "subprocess"           # subprocess（hub 拉起）| manual（手工登记）
+    proc: asyncio.subprocess.Process | None = None
+    ws: "web.WebSocketResponse | None" = None
+    hello: dict = None
+    pid: int | None = None
+    port: int | None = None            # manual 模式登记的 HTTP 端口
+    started_at: float = 0.0
+    last_active: float = 0.0
+    ready: asyncio.Event | None = None  # hello 到达置位（start 等待者用）
+    log_fh = None
+
+    @property
+    def online(self) -> bool:
+        return self.ws is not None
+
+
+@dataclass
+class PageClient:
+    pid: int
+    ws: "web.WebSocketResponse"
+    repo: str
+
+
+# ============================== 离线历史 reader（复用 session 渲染代码） ==============================
+
+_HIST_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()   # (repo, sid, ev_mtime, meta_mtime) → event
+
+
+def _render_history_sync(workspace: Path, repo: str, session_ref: str = "") -> dict:
+    """进程内 import session 渲染会话历史——与活实例同一份代码（Session.load 惰性化链路 +
+    to_history）。同步函数（重 CPU/IO），调用方经 asyncio.to_thread 跑。
+    session_ref 空 = 最近活跃 session；否则为名字或时间戳目录 id。"""
+    from session import Session, _resolve_session_path, _repo_sessions_dir  # 惰性 import（env 隔离）
+    sdir_root = _repo_sessions_dir(workspace)
+    meta_path: Path | None = None
+    if session_ref:
+        try:
+            meta_path = _resolve_session_path(session_ref, workspace)
+        except Exception:
+            meta_path = None
+        if meta_path is None:
+            return {"type": "session_history", "name": session_ref, "sid": "", "turns": [],
+                    "expand_from": 0, "total_turns": 0, "favorites": [],
+                    "error": f"会话「{session_ref}」不存在"}
+    else:
+        # 最近活跃：events.jsonl mtime 最新且非空（与 chat._pick_recent_session_name 同口径）
+        best = None
+        try:
+            for d in sdir_root.iterdir():
+                mp = d / "meta.json"
+                ev = d / "events.jsonl"
+                if not (d.is_dir() and mp.exists() and ev.exists() and ev.stat().st_size >= 200):
+                    continue
+                m = ev.stat().st_mtime
+                if best is None or m > best[0]:
+                    best = (m, mp)
+        except Exception:
+            best = None
+        if best is None:
+            return {"type": "session_history", "name": "(无会话)", "sid": "", "turns": [],
+                    "expand_from": 0, "total_turns": 0, "favorites": [],
+                    "error": "该 repo 暂无会话历史"}
+        meta_path = best[1]
+    try:
+        ev_mtime = (meta_path.parent / "events.jsonl").stat().st_mtime_ns \
+            if (meta_path.parent / "events.jsonl").exists() else 0
+        meta_mtime = meta_path.stat().st_mtime_ns
+    except OSError:
+        ev_mtime = meta_mtime = 0
+    cache_key = (repo, str(meta_path.parent.name), ev_mtime, meta_mtime)
+    hit = _HIST_CACHE.get(cache_key)
+    if hit is not None:
+        _HIST_CACHE.move_to_end(cache_key)
+        return hit
+    s = Session.load(str(meta_path), llm=None, workspace=workspace)
+    # 分档切片（与 server._history_event 对齐）：默认只渲染当前档（最后边界之后），
+    # 无分档兜底最近 _HIST_INITIAL 轮。
+    try:
+        bounds = sorted(getattr(s, "_tier_boundaries", None) or [])
+        start = bounds[-1] if bounds else 0
+        total = len(s.turns)
+        if total - start > _HIST_INITIAL:
+            start = total - _HIST_INITIAL
+        if start >= total:
+            start = max(0, total - 1)
+    except Exception:
+        start, total = 0, 0
+    try:
+        turns = s.to_history(start_turn=start)
+    except Exception:
+        turns = []
+    ev = {"type": "session_history",
+          "name": s.name or meta_path.parent.name,
+          "sid": meta_path.parent.name,
+          "turns": turns,
+          "expand_from": start, "total_turns": total,
+          "favorites": sorted(((getattr(s, "extra_state", None) or {}).get("favorites")) or [])}
+    _HIST_CACHE[cache_key] = ev
+    while len(_HIST_CACHE) > _HIST_LRU_MAX:
+        _HIST_CACHE.popitem(last=False)
+    return ev
+
+
+def _expand_history_sync(workspace: Path, session_ref: str, cur: int) -> dict:
+    """离线 expand_history：往回展开一档（15 轮）。返回 history_expand 事件。"""
+    from session import Session, _resolve_session_path
+    meta_path = _resolve_session_path(session_ref, workspace)
+    s = Session.load(str(meta_path), llm=None, workspace=workspace)
+    cur = max(0, min(int(cur or 0), len(s.turns)))
+    new_start = max(0, cur - 15)
+    try:
+        turns = s.to_history(start_turn=new_start, end_turn=cur)
+    except Exception:
+        turns = []
+    return {"type": "history_expand", "turns": turns,
+            "expand_from": new_start, "total_turns": len(s.turns)}
+
+
+def _list_sessions_sync(workspace: Path) -> list:
+    from session import list_sessions
+    return list_sessions(workspace=workspace)
+
+
+# ============================== Hub 主体 ==============================
+
+class InstanceHub:
+    """机器级单例 hub：注册表 + 实例子进程生命周期 + 桥 WS 转发 + 离线历史 + 页面服务。"""
+
+    def __init__(self, repos_root: Path | None = None, state_path: Path | None = None,
+                 spawn_cmd: list | None = None, hub_url: str = "",
+                 port: int = DEFAULT_PORT):
+        self._repos_root = Path(repos_root) if repos_root else None
+        self._state_path = Path(state_path) if state_path else (agt_home() / "hub" / "state.json")
+        self._spawn_cmd = spawn_cmd      # 测试注入：自定义拉起命令模板（含 {hub_ws}/{workspace} 占位）
+        self._hub_url = hub_url          # ws://127.0.0.1:<port>（子进程注册 URL 前缀）
+        self._port = port
+        self.repos: dict[str, RepoInfo] = {}
+        self.instances: dict[str, InstanceHandle] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self.pages: dict[str, list[PageClient]] = {}    # repo → 页面客户端
+        self._page_seq = 0
+        self._rid_seq = 0
+        self._exit_watchers: dict[str, asyncio.Task] = {}
+        self._started = time.time()
+
+    # ---------- 注册表 ----------
+
+    @property
+    def root(self) -> Path:
+        return self._repos_root if self._repos_root is not None else repos_root()
+
+    def scan(self):
+        """扫 repos_root 目录 + 解码 workspace + 合并 projects.json + state.json 持久化态。"""
+        self.repos.clear()
+        root = self.root
+        state = self._load_state()
+        if root.is_dir():
+            for d in sorted(root.iterdir()):
+                if not d.is_dir():
+                    continue
+                info = RepoInfo(repo=d.name, dir=d)
+                info.workspace = decode_workspace(d.name, base=root)
+                # projects.json 合并（<workspace>/.agent/projects.json——项目组名附卡显示）
+                if info.workspace is not None:
+                    try:
+                        pj = info.workspace / ".agent" / "projects.json"
+                        if pj.exists():
+                            pdata = json.loads(pj.read_text(encoding="utf-8")) or {}
+                            info.projects = [str(p.get("name") or pid)
+                                             for pid, p in (pdata.get("projects") or {}).items()] \
+                                if isinstance(pdata.get("projects"), dict) else \
+                                [str(x.get("name", "")) for x in (pdata.get("projects") or []) if isinstance(x, dict)]
+                    except Exception:
+                        pass
+                # state.json 里手工登记的 manual 实例（只登记不重复拉起）
+                st = state.get(d.name) or {}
+                if st.get("mode") == "manual":
+                    h = InstanceHandle(repo=d.name, workspace=info.workspace, mode="manual",
+                                       pid=st.get("pid"), port=st.get("port"),
+                                       last_active=st.get("last_active") or 0.0)
+                    self.instances[d.name] = h
+                self.repos[d.name] = info
+        self._save_state()
+
+    def _load_state(self) -> dict:
+        try:
+            return json.loads(self._state_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            return {}
+
+    def _save_state(self):
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            out = {}
+            for repo, h in self.instances.items():
+                out[repo] = {"pid": h.pid, "mode": h.mode, "port": h.port,
+                             "last_active": h.last_active, "started_at": h.started_at}
+            self._state_path.write_text(json.dumps(out, ensure_ascii=False, indent=1),
+                                        encoding="utf-8")
+        except Exception:
+            pass
+
+    def get_lock(self, repo: str) -> asyncio.Lock:
+        if repo not in self._locks:
+            self._locks[repo] = asyncio.Lock()
+        return self._locks[repo]
+
+    # ---------- 状态查询 ----------
+
+    def _pid_alive(self, pid) -> bool:
+        if not pid:
+            return False
+        try:
+            import psutil
+            return psutil.pid_exists(int(pid))
+        except Exception:
+            try:
+                os.kill(int(pid), 0)
+                return True
+            except OSError:
+                return False
+            except Exception:
+                return False
+
+    def _mem_mb(self, pid) -> float:
+        try:
+            import psutil
+            return round(psutil.Process(int(pid)).memory_info().rss / 1048576, 1)
+        except Exception:
+            return 0.0
+
+    def status(self, repo: str) -> dict:
+        info = self.repos.get(repo)
+        h = self.instances.get(repo)
+        d = {"repo": repo,
+             "workspace": str(info.workspace) if (info and info.workspace) else None,
+             "projects": (info.projects if info else []),
+             "managed": False, "online": False, "pid": None, "alive": False,
+             "mem_mb": 0.0, "mode": None, "port": None,
+             "last_active": 0.0, "started_at": 0.0,
+             "model": "", "version": ""}
+        if h is not None:
+            d.update(managed=True, online=h.online, pid=h.pid, mode=h.mode, port=h.port,
+                     last_active=h.last_active, started_at=h.started_at)
+            if h.mode == "subprocess" and h.proc is not None:
+                d["alive"] = h.proc.returncode is None
+            elif h.pid:
+                d["alive"] = self._pid_alive(h.pid)
+            if d["alive"] and h.pid:
+                d["mem_mb"] = self._mem_mb(h.pid)
+            if h.hello:
+                d["model"] = h.hello.get("model", "")
+                d["version"] = h.hello.get("version", "")
+        return d
+
+    def list_status(self) -> list:
+        return [self.status(r) for r in sorted(self.repos)]
+
+    # ---------- 子进程生命周期 ----------
+
+    def _build_spawn_cmd(self, repo: str, workspace: Path) -> list:
+        if self._spawn_cmd:
+            return [str(c).format(hub_ws=f"{self._hub_url}/ws/instance/{repo}",
+                                  workspace=str(workspace)) for c in self._spawn_cmd]
+        chat_py = _SRC_DIR / "chat.py"
+        return [sys.executable, str(chat_py),
+                "--hub", f"{self._hub_url}/ws/instance/{repo}",
+                "--workspace", str(workspace)]
+
+    async def start_instance(self, repo: str, timeout: int = _START_TIMEOUT) -> InstanceHandle:
+        """拉起（或复用）repo 实例子进程，等 hello 注册。per-repo 锁防并发重复拉起。
+        已 online / 已存活 / manual 登记 → 直接返回（幂等）。失败抛 RuntimeError。"""
+        async with self.get_lock(repo):
+            return await self._start_instance_locked(repo, timeout)
+
+    async def _start_instance_locked(self, repo: str, timeout: int = _START_TIMEOUT) -> InstanceHandle:
+        """start_instance 的锁内实现（调用方须已持有该 repo 锁——asyncio.Lock 不可重入，
+        send_message 激活链持锁直调本函数，不得再走公开入口二次抢锁）。"""
+        h = self.instances.get(repo)
+        if h is not None:
+            if h.online:
+                return h
+            if h.mode == "subprocess" and h.proc is not None and h.proc.returncode is None:
+                # 进程活着但桥未注册（装配中）→ 继续等 hello
+                pass
+            elif h.mode == "manual" and self._pid_alive(h.pid):
+                raise RuntimeError(f"实例已以手工 HTTP 模式运行（pid {h.pid}）——hub 不重复拉起")
+            elif h.pid and h.mode == "subprocess" and self._pid_alive(h.pid) and h.proc is None:
+                raise RuntimeError(f"state.json 记录的 pid {h.pid} 仍存活但桥未连接——请先停止或等待其注册")
+        info = self.repos.get(repo)
+        workspace = info.workspace if info else None
+        if workspace is None or not workspace.exists():
+            raise RuntimeError(f"repo「{repo}」的 workspace 不可解析或不存在，无法拉起")
+        # 旧句柄清理（进程已死）
+        if h is not None:
+            self._detach_handle(h, notify=False)
+        h = InstanceHandle(repo=repo, workspace=workspace, mode="subprocess",
+                           ready=asyncio.Event(), started_at=time.time())
+        self.instances[repo] = h
+        cmd = self._build_spawn_cmd(repo, workspace)
+        log_dir = self._state_path.parent / "logs"
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_fh = open(log_dir / f"{repo}.log", "ab")
+        except Exception:
+            log_fh = subprocess.DEVNULL
+        h.log_fh = log_fh
+        kwargs = {"cwd": str(workspace), "stdout": log_fh, "stderr": log_fh}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000   # CREATE_NO_WINDOW：禁弹控制台黑窗
+        try:
+            h.proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+        except Exception as e:
+            h.proc = None
+            self.instances.pop(repo, None)
+            raise RuntimeError(f"拉起子进程失败：{type(e).__name__}: {e}")
+        h.pid = h.proc.pid
+        self._save_state()
+        self._watch_exit(repo, h)
+        print(f"[hub] ▶ 拉起 {repo}（pid {h.pid}）：{' '.join(cmd[:2])} …")
+        try:
+            await asyncio.wait_for(h.ready.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            await self._kill_handle(h)
+            self.instances.pop(repo, None)
+            self._save_state()
+            raise RuntimeError(f"实例 {timeout}s 内未完成注册（见 {log_dir / (repo + '.log')}）")
+        return h
+
+    def _watch_exit(self, repo: str, h: InstanceHandle):
+        """hub 侧子进程退出感知：proc 终止回调 → 清理句柄 + 通知页面断连态。"""
+        async def _wait():
+            try:
+                rc = await h.proc.wait()
+            except Exception:
+                rc = None
+            cur = self.instances.get(repo)
+            if cur is h:
+                self._detach_handle(h, notify=True)
+                self._save_state()
+                print(f"[hub] ⏹ {repo} 子进程退出（rc={rc}）")
+        self._exit_watchers[repo] = asyncio.ensure_future(_wait())
+
+    def _detach_handle(self, h: InstanceHandle, notify: bool = True):
+        t = self._exit_watchers.pop(h.repo, None)
+        if t and not t.done():
+            t.cancel()
+        try:
+            if h.log_fh not in (None, subprocess.DEVNULL):
+                h.log_fh.close()
+        except Exception:
+            pass
+        if self.instances.get(h.repo) is h:
+            self.instances.pop(h.repo, None)
+        if notify:
+            self._notify_pages(h.repo, {"type": "system",
+                                        "text": "⚠️ 实例已断开（子进程退出）——发消息可重新唤醒"})
+
+    async def _kill_handle(self, h: InstanceHandle):
+        if h.proc is not None:
+            try:
+                if h.proc.returncode is None:
+                    h.proc.terminate()
+                    try:
+                        await asyncio.wait_for(h.proc.wait(), timeout=_STOP_GRACE)
+                    except asyncio.TimeoutError:
+                        h.proc.kill()
+            except Exception:
+                pass
+
+    async def stop_instance(self, repo: str) -> dict:
+        """停止：先桥内 shutdown 优雅退，3s 不退 terminate，再 3s 不退 kill。"""
+        async with self.get_lock(repo):
+            h = self.instances.get(repo)
+            if h is None:
+                return {"ok": False, "msg": "实例未在管理"}
+            if h.mode == "manual":
+                self.instances.pop(repo, None)
+                self._save_state()
+                return {"ok": True, "msg": "已取消手工登记（未杀进程）"}
+            if h.online:
+                try:
+                    await h.ws.send_json({"type": "shutdown"})
+                except Exception:
+                    pass
+            if h.proc is not None and h.proc.returncode is None:
+                try:
+                    await asyncio.wait_for(h.proc.wait(), timeout=_STOP_GRACE)
+                except asyncio.TimeoutError:
+                    await self._kill_handle(h)
+            self._detach_handle(h, notify=True)
+            self._save_state()
+            return {"ok": True, "msg": f"已停止（pid {h.pid}）"}
+
+    def register_manual(self, repo: str, pid: int, port: int = 0) -> dict:
+        """手工 HTTP 模式实例登记：只登记不重复拉起。"""
+        info = self.repos.get(repo)
+        h = InstanceHandle(repo=repo, workspace=info.workspace if info else None,
+                           mode="manual", pid=pid, port=port or None,
+                           last_active=time.time())
+        self.instances[repo] = h
+        self._save_state()
+        return {"ok": True, "msg": f"已登记手工实例（pid {pid}）"}
+
+    # ---------- 桥转发 ----------
+
+    async def bridge_send(self, h: InstanceHandle, obj: dict):
+        if h.ws is None:
+            raise RuntimeError("桥未连接")
+        await h.ws.send_json(obj)
+
+    async def send_message(self, repo: str, text: str, images: list | None = None) -> dict:
+        """消息激活链：查注册表 → 未跑则拉子进程（等 hello）→ 消息经桥注入。
+        返回 {"ok": bool, "msg": str, "woken": bool}。"""
+        woken = False
+        async with self.get_lock(repo):
+            h = self.instances.get(repo)
+            if h is None or not h.online:
+                woken = True
+                h = await self._start_instance_locked(repo)   # 锁内直调（Lock 不可重入）
+            h.last_active = time.time()
+            self._page_seq += 1
+            page_id = self._page_seq
+            frame = json.dumps({"text": text, "images": images or []}, ensure_ascii=False) \
+                if images else text
+            try:
+                await self.bridge_send(h, {"type": "rpc", "rid": f"s{page_id}",
+                                           "raw": frame, "page_id": page_id})
+            except Exception as e:
+                return {"ok": False, "woken": woken,
+                        "msg": f"消息注入失败：{type(e).__name__}: {e}"}
+            return {"ok": True, "woken": woken,
+                    "msg": ("🚀 实例已唤醒，消息已注入" if woken else "✅ 消息已注入")}
+
+    def _notify_pages(self, repo: str, ev: dict):
+        for c in list(self.pages.get(repo) or []):
+            try:
+                asyncio.ensure_future(_safe_send(c.ws, ev))
+            except Exception:
+                pass
+
+    async def _page_send(self, c: PageClient, ev: dict):
+        await _safe_send(c.ws, ev)
+
+    # ---------- WS：实例注册端点 ----------
+
+    async def ws_instance(self, request: web.Request):
+        repo = request.match_info["repo"]
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+        info = self.repos.get(repo)
+        h = self.instances.get(repo)
+        # 复用 start_instance 已建的句柄（它正等 ready——替换会把 hello 的唤醒信号丢给新句柄）；
+        # 仅句柄缺失或子进程已死时重建。
+        if h is None or (h.proc is not None and h.proc.returncode is not None):
+            if h is not None:
+                self._detach_handle(h, notify=False)
+            h = InstanceHandle(repo=repo, workspace=info.workspace if info else None,
+                               mode="subprocess")
+            self.instances[repo] = h
+        h.ws = ws
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        d = json.loads(msg.data)
+                    except Exception:
+                        continue
+                    t = d.get("type")
+                    if t == "hello":
+                        h.hello = d
+                        h.pid = d.get("pid") or h.pid
+                        h.started_at = h.started_at or time.time()
+                        h.last_active = time.time()
+                        if h.ready is None:
+                            h.ready = asyncio.Event()
+                        if not h.ready.is_set():
+                            h.ready.set()
+                        self._save_state()
+                        print(f"[hub] ✅ {repo} 已注册（pid {h.pid}，模型 {d.get('model', '?')}）")
+                        self._notify_pages(repo, {"type": "system",
+                                                  "text": "✅ 实例已连接（hub 桥模式）"})
+                    elif t == "event":
+                        h.last_active = time.time()
+                        self._notify_pages(repo, d.get("ev") or {})
+                    elif t == "rpc_resp":
+                        # rpc 响应只回发起页面：rid 形如 "p<pid_seq>"——找到对应页签定向回发
+                        rid = str(d.get("rid") or "")
+                        ev = d.get("ev") or {}
+                        pid = _rid_to_page(rid)
+                        sent = False
+                        for c in list(self.pages.get(repo) or []):
+                            if pid is None or c.pid == pid:
+                                await _safe_send(c.ws, ev)
+                                sent = True
+                        if not sent and pid is not None:
+                            pass   # 页面已走开：丢弃
+                    elif t == "ping":
+                        await ws.send_json({"type": "pong"})
+                    elif t == "bye":
+                        break
+                elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED,
+                                  WSMsgType.ERROR):
+                    break
+        finally:
+            if h.ws is ws:
+                h.ws = None
+            self._save_state()
+            # 子进程模式：进程退出由 _watch_exit 清理；手工/桥断而进程在 → 标 offline 保留句柄
+            print(f"[hub] 🔌 {repo} 桥断开（实例进程状态：{'存活' if (h.proc and h.proc.returncode is None) else '未知'}）")
+            self._notify_pages(repo, {"type": "system",
+                                      "text": "⚠️ 实例桥断开——页面暂不可交互（实例可能仍在运行）"})
+        return ws
+
+    # ---------- WS：页面端点 ----------
+
+    async def ws_page(self, request: web.Request):
+        repo = request.match_info["repo"]
+        info = self.repos.get(repo)
+        if info is None:
+            return web.json_response({"error": f"未知 repo：{repo}"}, status=404)
+        self._page_seq += 1
+        c = PageClient(pid=self._page_seq, ws=web.WebSocketResponse(heartbeat=30), repo=repo)
+        await c.ws.prepare(request)
+        self.pages.setdefault(repo, []).append(c)
+        h = self.instances.get(repo)
+        online = h is not None and h.online
+        # 连接握手：系统消息 + （离线时）会话列表 + 最近会话离线历史
+        try:
+            if online and h.hello:
+                await _safe_send(c.ws, {"type": "system",
+                                        "text": f"已连接（hub 桥模式）。模型={h.hello.get('model', '?')}。",
+                                        "models": h.hello.get("models") or [],
+                                        "preset": [], "current_model": h.hello.get("model", ""),
+                                        "first_run": bool(h.hello.get("first_run")),
+                                        "hub": True})
+            else:
+                await _safe_send(c.ws, {"type": "system", "hub": True,
+                                        "text": "hub 形态：实例未运行——可直接浏览离线历史，发消息将自动唤醒实例（冷启约 10-60s）。"})
+            try:
+                names = await asyncio.to_thread(_list_sessions_sync, info.workspace) \
+                    if info.workspace else []
+                await _safe_send(c.ws, {"type": "sessions", "names": names})
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            async for msg in c.ws:
+                if msg.type != WSMsgType.TEXT:
+                    break
+                raw = msg.data
+                await self._handle_page_input(c, repo, info, raw)
+        except Exception:
+            pass
+        finally:
+            lst = self.pages.get(repo) or []
+            if c in lst:
+                lst.remove(c)
+        return c.ws
+
+    async def _handle_page_input(self, c: PageClient, repo: str, info: RepoInfo, raw: str):
+        """页面帧处理：JSON action → 桥转发（在线）/离线子集；文本 → 激活+注入。"""
+        h = self.instances.get(repo)
+        online = h is not None and h.online
+        try:
+            d = json.loads(raw) if raw.lstrip().startswith("{") else None
+        except Exception:
+            d = None
+        if isinstance(d, dict) and d.get("action"):
+            action = d.get("action")
+            if online:
+                self._rid_seq += 1
+                rid = f"p{c.pid}_{self._rid_seq}"
+                try:
+                    await self.bridge_send(h, {"type": "rpc", "rid": rid,
+                                               "raw": raw, "page_id": c.pid})
+                except Exception as e:
+                    await _safe_send(c.ws, {"type": "system",
+                                            "text": f"⚠️ 转发失败：{type(e).__name__}: {e}"})
+                return
+            # 离线：P0 离线子集
+            if action == "list_sessions":
+                try:
+                    names = await asyncio.to_thread(_list_sessions_sync, info.workspace) \
+                        if info.workspace else []
+                    await _safe_send(c.ws, {"type": "sessions", "names": names})
+                except Exception:
+                    await _safe_send(c.ws, {"type": "sessions", "names": []})
+                return
+            if action == "current_history":
+                if info.workspace is None:
+                    await _safe_send(c.ws, {"type": "system",
+                                            "text": "⚠️ 该 repo 的 workspace 不可解析，无法离线读取历史"})
+                    return
+                await _safe_send(c.ws, {"type": "system", "transient": True,
+                                        "text": "📖 离线读取历史中…（冷读大会话可能需十几秒）"})
+                try:
+                    ev = await asyncio.to_thread(_render_history_sync, info.workspace, repo, "")
+                    await _safe_send(c.ws, ev)
+                except Exception as e:
+                    await _safe_send(c.ws, {"type": "system",
+                                            "text": f"⚠️ 离线历史读取失败：{type(e).__name__}: {e}"})
+                return
+            if action == "expand_history":
+                await _safe_send(c.ws, {"type": "system", "transient": True,
+                                        "text": "⚠️ 离线模式不支持展开更早（请先启动实例）"})
+                return
+            await _safe_send(c.ws, {"type": "system",
+                                    "text": f"⚠️「{action}」暂不支持：实例未启动（发消息可唤醒），"
+                                            f"或该端点属 hub 形态 P1 范围（直连模式可用）"})
+            return
+        # 文本帧（含 {text,...} JSON 形态）→ 激活 + 注入
+        if isinstance(d, dict):
+            text = str(d.get("text") or "").strip()
+            images = d.get("images") or []
+        else:
+            text, images = raw.strip(), []
+        if not text and not images:
+            return
+        if info.workspace is None:
+            await _safe_send(c.ws, {"type": "system",
+                                    "text": "⚠️ 该 repo 的 workspace 不可解析，无法唤醒实例"})
+            return
+        if not online:
+            await _safe_send(c.ws, {"type": "system",
+                                    "text": "🚀 实例未运行，正在唤醒…（冷启通常 10-60s）"})
+        try:
+            r = await self.send_message(repo, text, images)
+        except Exception as e:
+            await _safe_send(c.ws, {"type": "system",
+                                    "text": f"❌ 唤醒/注入失败：{type(e).__name__}: {e}"})
+            return
+        if not r.get("ok"):
+            await _safe_send(c.ws, {"type": "system", "text": f"❌ {r.get('msg')}"})
+        elif r.get("woken"):
+            await _safe_send(c.ws, {"type": "system", "text": f"✅ {r.get('msg')}"})
+        # 非唤醒路径的"✅ 已接收"由实例侧 _handle_user_input 自己的 system 回执送达
+
+    # ---------- HTTP：管理 API ----------
+
+    async def api_instances(self, request: web.Request):
+        self.scan()
+        return web.json_response({"instances": self.list_status(),
+                                 "hub": {"port": self._port, "started_at": self._started}})
+
+    async def api_instance_start(self, request: web.Request):
+        repo = request.match_info["repo"]
+        try:
+            h = await self.start_instance(repo)
+        except Exception as e:
+            return web.json_response({"ok": False, "msg": str(e)}, status=400)
+        return web.json_response({"ok": True, "msg": f"已启动（pid {h.pid}）",
+                                  "status": self.status(repo)})
+
+    async def api_instance_stop(self, request: web.Request):
+        repo = request.match_info["repo"]
+        return web.json_response(await self.stop_instance(repo))
+
+    async def api_instance_message(self, request: web.Request):
+        repo = request.match_info["repo"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return web.json_response({"ok": False, "msg": "未提供 text"}, status=400)
+        try:
+            return web.json_response(await self.send_message(repo, text, body.get("images")))
+        except Exception as e:
+            return web.json_response({"ok": False, "msg": f"{type(e).__name__}: {e}"}, status=400)
+
+    async def api_instance_register(self, request: web.Request):
+        repo = request.match_info["repo"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        pid = int(body.get("pid") or 0)
+        if not pid:
+            return web.json_response({"ok": False, "msg": "未提供 pid"}, status=400)
+        return web.json_response(self.register_manual(repo, pid, int(body.get("port") or 0)))
+
+    async def api_history(self, request: web.Request):
+        repo = request.query.get("repo", "").strip()
+        sess = request.query.get("session", "").strip()
+        info = self.repos.get(repo)
+        if info is None:
+            self.scan()
+            info = self.repos.get(repo)
+        if info is None:
+            return web.json_response({"error": f"未知 repo：{repo}"}, status=404)
+        if info.workspace is None:
+            return web.json_response({"error": "workspace 不可解析"}, status=400)
+        try:
+            ev = await asyncio.to_thread(_render_history_sync, info.workspace, repo, sess)
+            return web.json_response(ev)
+        except Exception as e:
+            return web.json_response({"error": f"{type(e).__name__}: {e}"}, status=500)
+
+    async def api_sessions(self, request: web.Request):
+        repo = request.query.get("repo", "").strip()
+        info = self.repos.get(repo)
+        if info is None or info.workspace is None:
+            return web.json_response({"names": []})
+        try:
+            return web.json_response({"names": await asyncio.to_thread(_list_sessions_sync, info.workspace)})
+        except Exception:
+            return web.json_response({"names": []})
+
+    async def api_fallback(self, request: web.Request):
+        return web.json_response(
+            {"error": "hub 形态不支持该端点（P1 管理端点桥接待办）——请直连实例模式使用",
+             "hub": True}, status=501)
+
+    # ---------- 静态页面服务 ----------
+
+    async def hub_page(self, request: web.Request):
+        return _serve_static_file("hub.html", request)
+
+    async def instance_asset(self, request: web.Request):
+        """/<repo>/... —— hub 代服务 src/static（index.html 注入 hub 形态标记）。"""
+        repo = request.match_info["repo"]
+        sub = request.match_info.get("path", "")
+        if repo not in self.repos:
+            self.scan()
+        if repo not in self.repos:
+            return web.json_response({"error": f"未知 repo：{repo}"}, status=404)
+        if not sub or sub.endswith("/"):
+            sub = (sub + "index.html").lstrip("/")
+        return _serve_static_file(sub, request, repo=repo)
+
+    async def icon_route(self, request: web.Request):
+        return _serve_static_file(f"icons/{request.match_info['name']}", request)
+
+    async def i18n_route(self, request: web.Request):
+        return _serve_static_file("i18n/engine.js", request)
+
+    async def i18n_api(self, request: web.Request):
+        p = STATIC_DIR / "i18n" / (request.query.get("lang", "zh") + ".json")
+        if p.exists():
+            return web.Response(text=p.read_text(encoding="utf-8"),
+                                content_type="application/json")
+        return web.json_response({}, status=404)
+
+    async def manifest_route(self, request: web.Request):
+        return _serve_static_file("manifest.json", request)
+
+
+def _rid_to_page(rid: str):
+    """rid 形如 p<pid>_<n> → pid（int）；s<pid>（hub 直发）→ None（广播语义）。"""
+    m = re.match(r"^p(\d+)_", rid or "")
+    return int(m.group(1)) if m else None
+
+
+async def _safe_send(ws, ev: dict):
+    try:
+        await ws.send_json(ev)
+    except Exception:
+        pass
+
+
+_HTML_CACHE: dict = {}
+
+
+def _serve_html_transform(filename: str, repo: str | None) -> str | None:
+    """静态 HTML 读取 + mtime 缓存；repo 非空（hub 代服务形态）→ 注入 __AGT_HUB__ 标记。"""
+    try:
+        mtime = (STATIC_DIR / filename).stat().st_mtime_ns
+    except OSError:
+        return None
+    key = (filename, repo)
+    ent = _HTML_CACHE.get(key)
+    if ent is not None and ent["mtime"] == mtime:
+        text = ent["text"]
+    else:
+        try:
+            text = (STATIC_DIR / filename).read_text(encoding="utf-8")
+        except OSError:
+            return None
+        _HTML_CACHE[key] = {"mtime": mtime, "text": text}
+    if repo:
+        marker = ('<script>window.__AGT_HUB__='
+                  + json.dumps({"repo": repo, "via": "instance_hub"}, ensure_ascii=False)
+                  + ';</script>')
+        # 注入位置必须在 </head> 前（主脚本解析期就调 connectWS 读 __AGT_HUB__——
+        # 注入到 </body> 前会晚于主脚本执行，探测永远拿不到标记）。
+        # 判重不能用「文本里是否出现 __AGT_HUB__」——index.html 探测代码本身引用它；
+        # 缓存键含 repo、源文本 mtime 不变不重读，不会累积。
+        if "</head>" in text:
+            text = text.replace("</head>", marker + "\n</head>", 1)
+        elif "</body>" in text:
+            text = text.replace("</body>", marker + "\n</body>", 1)
+    return text
+
+
+def _serve_static_file(rel: str, request: web.Request, repo: str | None = None):
+    rel = (rel or "").lstrip("/")
+    # 防目录穿越
+    target = (STATIC_DIR / rel).resolve()
+    if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        return web.json_response({"error": f"not found: {rel}"}, status=404)
+    if target.suffix == ".html":
+        text = _serve_html_transform(rel, repo)
+        if text is None:
+            return web.json_response({"error": "not found"}, status=404)
+        return web.Response(text=text, content_type="text/html")
+    import mimetypes
+    mt = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    return web.Response(body=target.read_bytes(), content_type=mt)
+
+
+# ============================== 装配 & CLI ==============================
+
+def create_app(hub: InstanceHub) -> web.Application:
+    app = web.Application()
+    app.router.add_get("/", hub.hub_page)
+    app.router.add_get("/hub.html", hub.hub_page)
+    app.router.add_get("/ws/instance/{repo}", hub.ws_instance)
+    app.router.add_get("/ws/page/{repo}", hub.ws_page)
+    app.router.add_get("/api/instances", hub.api_instances)
+    app.router.add_post("/api/instances/{repo}/start", hub.api_instance_start)
+    app.router.add_post("/api/instances/{repo}/stop", hub.api_instance_stop)
+    app.router.add_post("/api/instances/{repo}/message", hub.api_instance_message)
+    app.router.add_post("/api/instances/{repo}/register", hub.api_instance_register)
+    app.router.add_get("/api/history", hub.api_history)
+    app.router.add_get("/api/sessions", hub.api_sessions)
+    app.router.add_get("/icons/{name}", hub.icon_route)
+    app.router.add_get("/api/i18n", hub.i18n_api)
+    app.router.add_get("/i18n/engine.js", hub.i18n_route)
+    app.router.add_get("/manifest.json", hub.manifest_route)
+    # hub 代服务实例页面：/<repo>/ 与 /<repo>/<path>（放在 /api/* 之后，避免吞路由）
+    app.router.add_get("/{repo}/", hub.instance_asset)
+    app.router.add_get("/{repo}/{path:.*}", hub.instance_asset)
+    # 其它 /api/*：501 提示（P1 桥接待办）
+    app.router.add_get("/api/{rest:.*}", hub.api_fallback)
+    app.router.add_post("/api/{rest:.*}", hub.api_fallback)
+    return app
+
+
+def build_hub(port: int = DEFAULT_PORT, host: str = "0.0.0.0", **kw) -> InstanceHub:
+    hub = InstanceHub(hub_url=f"ws://127.0.0.1:{port}", port=port, **kw)
+    hub.scan()
+    return hub
+
+
+def run_cli(argv: list) -> int:
+    """agt hub [--port 9100] [--host 0.0.0.0]——常驻不自动退出（它管子进程生命周期）。"""
+    import argparse
+    ap = argparse.ArgumentParser(prog="agt hub", description="实例 Hub（子进程无端口形态管理）")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--host", default="0.0.0.0")
+    args = ap.parse_args(argv)
+    hub = build_hub(port=args.port)
+    print(f"🏠 实例 Hub 启动：http://{args.host}:{args.port}/（管理页）  repos 根：{hub.root}")
+    print(f"   state：{hub._state_path}   （Ctrl+C 退出；已拉起的实例进程不会自动杀）")
+    app = create_app(hub)
+    web.run_app(app, host=args.host, port=args.port, print=None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli(sys.argv[1:]))

@@ -1,0 +1,440 @@
+"""test_instance_hub.py —— 实例 Hub 隔离冒烟（p_a5937f79 步骤 10）。
+
+覆盖：
+  ① 注册表扫描解码（_origin.txt 真值 / 启发式兜底 / projects.json 合并 / state.json 持久化）
+  ② start/stop/status（含重复拉起防护、并发激活只拉一次、manual 登记不重拉）
+  ③ 离线历史渲染（构造小 events+meta 断言 to_history 切片）
+  ④ 消息激活转发闭环（页面文本 → hub 拉子进程 → 桥注入 → 回声到页面）
+  ⑤ 桥 WS 断连清理（实例退出 → offline + 页面断连提示）
+  ⑥ headless 模式桥循环（mock agent：rpc list_sessions 经 _handle_user_input 共用链路往返 +
+     shutdown 优雅退出）
+
+隔离：临时 repos 根 + 假 workspace + mock 实例子进程（echo 桥协议）；session.REPOS_DIR 与
+迁移开关全部 monkeypatch——不碰生产 ~/.agt。
+运行：pytest test/test_instance_hub.py（仓库根）
+"""
+import asyncio
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from aiohttp import web, WSMsgType
+import aiohttp
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+import instance_hub as ih                                     # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_session(tmp_path_factory, monkeypatch):
+    """session 模块全局隔离（autouse）：hub 的页面握手会经 to_thread 调 _list_sessions_sync
+    → session._repo_sessions_dir——不隔离的话进程级迁移开关是 False，会把开发仓库根
+    sessions/ 与 ~/.agt/sessions 的存量目录当真值搬进真实 repos 根（污染 + 巨慢）。
+    REPOS_DIR/legacy 源全指临时目录 + 迁移开关全关。"""
+    import session as sess_mod
+    root = tmp_path_factory.mktemp("sess_repos")
+    monkeypatch.setattr(sess_mod, "REPOS_DIR", root)
+    monkeypatch.setattr(sess_mod, "SESSIONS_DIR", root / "_legacy")
+    monkeypatch.setattr(sess_mod, "_LEGACY_SESSIONS_DIR", root / "_legacy2")
+    monkeypatch.setattr(sess_mod, "_ALL_MIGRATED", True)
+    monkeypatch.setattr(sess_mod, "_MIGRATED_FLAT_TO_FOLDER", True)
+    monkeypatch.setattr(sess_mod, "_MIGRATED_HASH", True)
+    yield
+
+
+# ---------------- mock 实例子进程脚本（echo 桥协议） ----------------
+
+MOCK_INSTANCE_SRC = '''\
+import asyncio, json, os, sys
+import aiohttp
+
+def main():
+    a = sys.argv[1:]
+    url = a[a.index("--hub") + 1] if "--hub" in a else ""
+    repo = url.rsplit("/", 1)[-1]
+
+    async def run():
+        async with aiohttp.ClientSession() as sess:
+            async with sess.ws_connect(url, heartbeat=30) as w:
+                await w.send_json({"type": "hello", "repo": repo, "workspace": os.getcwd(),
+                                   "pid": os.getpid(), "version": "mock-0.0.1",
+                                   "model": "mock-model", "models": [{"name": "mock"}],
+                                   "first_run": False})
+                async for m in w:
+                    if m.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    try:
+                        d = json.loads(m.data)
+                    except Exception:
+                        continue
+                    t = d.get("type")
+                    if t == "rpc":
+                        await w.send_json({"type": "rpc_resp", "rid": d.get("rid"),
+                                           "ev": {"type": "system",
+                                                  "text": "MOCK_ECHO:" + str(d.get("raw"))[:120]}})
+                    elif t == "send_message":
+                        await w.send_json({"type": "event",
+                                           "ev": {"type": "answer",
+                                                  "text": "MOCK_ANS:" + str(d.get("text"))}})
+                    elif t == "ping":
+                        await w.send_json({"type": "pong"})
+                    elif t == "shutdown":
+                        await w.send_json({"type": "bye"})
+                        break
+    asyncio.run(run())
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+# ---------------- 进程内 hub 服务器（线程跑独立 loop，端口 0  ephemeral） ----------------
+
+class HubServer:
+    def __init__(self, hub: ih.InstanceHub):
+        self.hub = hub
+        self.loop = asyncio.new_event_loop()
+        self.port = 0
+        self.ready = threading.Event()
+        self._runner = None
+        self._th = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+
+        async def hold():
+            self._runner = web.AppRunner(ih.create_app(self.hub))
+            await self._runner.setup()
+            site = web.TCPSite(self._runner, "127.0.0.1", 0)
+            await site.start()
+            self.port = site._server.sockets[0].getsockname()[1]
+            self.hub._hub_url = f"ws://127.0.0.1:{self.port}"
+            self.ready.set()
+            try:
+                while True:
+                    await asyncio.sleep(0.2)
+            finally:
+                await self._runner.cleanup()
+
+        try:
+            self.loop.run_until_complete(hold())
+        except Exception:
+            pass
+
+    def start(self) -> "HubServer":
+        self._th.start()
+        assert self.ready.wait(10), "hub 服务器启动超时"
+        return self
+
+    def submit(self, coro, timeout=60):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+
+    async def _page_client(self, repo: str):
+        return await aiohttp.ClientSession().ws_connect(
+            f"ws://127.0.0.1:{self.port}/ws/page/{repo}", heartbeat=30)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """临时 repos 根 + 两个假 workspace + mock 实例脚本 + 注入 spawn_cmd 的 hub。"""
+    ih._HIST_CACHE.clear()
+    root = tmp_path / "repos"
+    root.mkdir()
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    key1 = ih.encode_workspace(ws1)
+    key2 = ih.encode_workspace(ws2)
+    for key, ws in ((key1, ws1), (key2, ws2)):
+        d = root / key
+        d.mkdir()
+        (d / "_origin.txt").write_text(str(ws), encoding="utf-8")
+    mock_py = tmp_path / "mock_instance.py"
+    mock_py.write_text(MOCK_INSTANCE_SRC, encoding="utf-8")
+    hub = ih.InstanceHub(repos_root=root, state_path=tmp_path / "hub" / "state.json",
+                         spawn_cmd=[sys.executable, str(mock_py),
+                                    "--hub", "{hub_ws}", "--workspace", "{workspace}"])
+    hub.scan()
+    srv = HubServer(hub).start()
+    yield {"tmp": tmp_path, "root": root, "ws1": ws1, "ws2": ws2,
+           "key1": key1, "key2": key2, "hub": hub, "srv": srv}
+    # 清理：停掉可能残留的实例子进程 + hub 服务器（cleanup 竞态告警无害，吞掉）
+    try:
+        for repo in list(hub.instances):
+            srv.submit(hub.stop_instance(repo), timeout=15)
+    except Exception:
+        pass
+    try:
+        if srv._runner is not None:
+            asyncio.run_coroutine_threadsafe(srv._runner.cleanup(), srv.loop).result(5)
+    except Exception:
+        pass
+    try:
+        srv.loop.call_soon_threadsafe(srv.loop.stop)
+    except Exception:
+        pass
+
+
+# ---------------- ① 注册表扫描解码 ----------------
+
+def test_registry_scan_decode(env):
+    hub = env["hub"]
+    hub.scan()
+    assert env["key1"] in hub.repos and env["key2"] in hub.repos
+    assert hub.repos[env["key1"]].workspace == env["ws1"].resolve() or \
+        str(hub.repos[env["key1"]].workspace) == str(env["ws1"])
+    # projects.json 合并
+    pj = env["ws1"] / ".agent" / "projects.json"
+    pj.parent.mkdir(parents=True, exist_ok=True)
+    pj.write_text(json.dumps({"projects": [{"name": "演示项目组"}]}), encoding="utf-8")
+    hub.scan()
+    assert hub.repos[env["key1"]].projects == ["演示项目组"]
+    # 无 _origin.txt 且路径不可解析 → workspace None（只登记不拉起）
+    bad = env["root"] / "Z--nonexistent-xyz"
+    bad.mkdir()
+    hub.scan()
+    assert hub.repos["Z--nonexistent-xyz"].workspace is None
+    # state.json 持久化（manual 登记落盘）
+    hub.register_manual(env["key1"], os.getpid(), 8000)
+    st = json.loads((env["tmp"] / "hub" / "state.json").read_text(encoding="utf-8"))
+    assert st[env["key1"]]["mode"] == "manual" and st[env["key1"]]["pid"] == os.getpid()
+    # scan 后 manual 句柄还原
+    hub2 = ih.InstanceHub(repos_root=env["root"], state_path=env["tmp"] / "hub" / "state.json")
+    hub2.scan()
+    assert hub2.instances[env["key1"]].mode == "manual"
+    assert hub2.instances[env["key1"]].pid == os.getpid()
+
+
+def test_encode_decode_roundtrip(env):
+    for ws in (env["ws1"], env["ws2"]):
+        key = ih.encode_workspace(ws)
+        d = env["root"] / key
+        d.mkdir(exist_ok=True)
+        (d / "_origin.txt").write_text(str(ws), encoding="utf-8")
+        got = ih.decode_workspace(key, base=env["root"])
+        assert got is not None and str(got) == str(ws.resolve()) or str(got) == str(ws)
+
+
+# ---------------- ② start/stop/status + 重复拉起防护 ----------------
+
+def test_start_stop_status(env):
+    hub, srv = env["hub"], env["srv"]
+    repo = env["key1"]
+
+    async def scenario():
+        h1 = await hub.start_instance(repo, timeout=30)
+        assert h1.online and h1.pid
+        # 重复 start → 同一进程（幂等）
+        h2 = await hub.start_instance(repo, timeout=5)
+        assert h2.pid == h1.pid
+        # 并发 start → 只拉一次（per-repo 锁 + 幂等）
+        hs = await asyncio.gather(*(hub.start_instance(repo, timeout=5) for _ in range(3)))
+        assert len({x.pid for x in hs}) == 1
+        st = hub.status(repo)
+        assert st["online"] and st["alive"] and st["mode"] == "subprocess"
+        assert st["model"] == "mock-model" and st["pid"] == h1.pid
+        # 手工登记不重拉（活 pid）
+        hub.register_manual(env["key2"], os.getpid())
+        with pytest.raises(RuntimeError):
+            await hub.start_instance(env["key2"], timeout=5)
+        # stop → 进程退出、句柄清理
+        r = await hub.stop_instance(repo)
+        assert r["ok"]
+        await asyncio.sleep(0.3)
+        assert hub.status(repo)["managed"] is False
+    srv.submit(scenario(), timeout=90)
+
+
+# ---------------- ③ 离线历史渲染 ----------------
+
+def test_offline_history(env, tmp_path, monkeypatch):
+    import session as sess_mod
+    root, ws1, key1 = env["root"], env["ws1"], env["key1"]
+    # 隔离：REPOS_DIR 指临时根 + 迁移开关全关（不碰生产 ~/.agt）
+    monkeypatch.setattr(sess_mod, "REPOS_DIR", root)
+    monkeypatch.setattr(sess_mod, "_ALL_MIGRATED", True)
+    monkeypatch.setattr(sess_mod, "_MIGRATED_FLAT_TO_FOLDER", True)
+    monkeypatch.setattr(sess_mod, "_MIGRATED_HASH", True)
+    sdir = root / key1 / "sessions" / "20261211_120000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    ev = [
+        {"event": "turn_start", "user": "用户一", "images": []},
+        {"event": "turn_end", "answer": "答案一", "summary": ""},
+        {"event": "turn_start", "user": "用户二", "images": []},
+        {"event": "turn_end", "answer": "答案二", "summary": ""},
+    ]
+    (sdir / "events.jsonl").write_text(
+        "\n".join(json.dumps(e, ensure_ascii=False) for e in ev) + "\n", encoding="utf-8")
+    (sdir / "meta.json").write_text(
+        json.dumps({"system": "t", "name": "demo", "created_at": 1,
+                    "recent_window_turns": 4}, ensure_ascii=False), encoding="utf-8")
+    ih._HIST_CACHE.clear()
+    out = ih._render_history_sync(ws1, key1, "")
+    assert out["type"] == "session_history"
+    assert out["name"] == "demo"
+    assert out["total_turns"] == 2 and len(out["turns"]) == 2
+    assert out["turns"][0]["user"] == "用户一" and out["turns"][1]["answer"] == "答案二"
+    # 指定 session 引用
+    out2 = ih._render_history_sync(ws1, key1, "20261211_120000")
+    assert out2["sid"] == "20261211_120000"
+    # 不存在的会话 → error 字段不炸
+    out3 = ih._render_history_sync(ws1, key1, "不存在的会话xyz")
+    assert out3.get("error")
+    # LRU 命中（同 key 二次调用走缓存，turns 一致）
+    out4 = ih._render_history_sync(ws1, key1, "")
+    assert out4["turns"] == out["turns"]
+    assert len(ih._HIST_CACHE) >= 1
+
+
+# ---------------- ④ 消息激活转发闭环 + ⑤ 桥 WS 断连清理 ----------------
+
+async def _collect(ws, pred, timeout=20):
+    """收页面消息直到 pred(ev) 命中（或超时抛）。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        m = await ws.receive(timeout=max(0.5, timeout - (time.time() - t0)))
+        if m.type != WSMsgType.TEXT:
+            continue
+        d = json.loads(m.data)
+        if pred(d):
+            return d
+    raise AssertionError(f"超时未等到目标消息（{timeout}s）")
+
+
+def test_message_activation_and_disconnect(env):
+    hub, srv = env["hub"], env["srv"]
+    repo = env["key1"]
+
+    async def scenario():
+        # 页面连上（实例离线）→ 发文本 → hub 自动拉起 mock → 注入 → 回声到页面
+        page = await srv._page_client(repo)
+        try:
+            await _collect(page, lambda d: d.get("type") == "system")   # 连接握手系统消息
+            await page.send_json({"text": "你好hub"})
+            echo = await _collect(page, lambda d: "MOCK_ECHO:你好hub" in json.dumps(d, ensure_ascii=False))
+            assert echo  # 激活闭环命中
+            st = hub.status(repo)
+            assert st["online"] and st["alive"] and st["started_at"] > 0
+            # ⑤ 断连清理：shutdown → mock bye 退出 → hub 标 offline + 页面收断连提示
+            r = await hub.stop_instance(repo)
+            assert r["ok"]
+            disc = await _collect(page, lambda d: d.get("type") == "system" and
+                                  ("断开" in (d.get("text") or "") or "退出" in (d.get("text") or "")),
+                                  timeout=15)
+            assert disc
+            await asyncio.sleep(0.3)
+            assert hub.status(repo)["managed"] is False
+            # 断连后可重新激活（再次拉起）
+            await page.send_json({"text": "再来"})
+            echo2 = await _collect(page, lambda d: "MOCK_ECHO:再来" in json.dumps(d, ensure_ascii=False),
+                                   timeout=30)
+            assert echo2
+        finally:
+            await page.close()
+    srv.submit(scenario(), timeout=120)
+
+
+# ---------------- ⑥ headless 模式桥循环（mock agent，共用 _handle_user_input 链路） ----------------
+
+def test_headless_mode_bridge(env, tmp_path, monkeypatch):
+    import chat as chat_mod
+    import server as srv_mod
+    import session as sess_mod
+
+    root, ws1, key1 = env["root"], env["ws1"], env["key1"]
+    monkeypatch.setattr(sess_mod, "REPOS_DIR", root)
+    monkeypatch.setattr(sess_mod, "_ALL_MIGRATED", True)
+    monkeypatch.setattr(sess_mod, "_MIGRATED_FLAT_TO_FOLDER", True)
+    monkeypatch.setattr(sess_mod, "_MIGRATED_HASH", True)
+    # 造一个会话（list_sessions 断言用）
+    sdir = root / key1 / "sessions" / "20261211_090000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "meta.json").write_text(
+        json.dumps({"system": "t", "name": "hl", "created_at": 1}, ensure_ascii=False),
+        encoding="utf-8")
+    (sdir / "events.jsonl").write_text("", encoding="utf-8")
+
+    # mock 装配：假 agent / 假 MCP / workspace 指临时
+    class FakeAgent:
+        model_name = "fake-model"
+        tools = []
+        registry = None
+        busy = False
+        _stop_flag = False
+
+        def pop_inbox(self, skip=None):
+            return None
+
+        def count_pending_each(self):
+            return 0
+
+        def shutdown(self):
+            pass
+
+    class FakeMCP:
+        def connect_from_config(self, path):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(chat_mod, "build_agent", lambda *a, **k: FakeAgent())
+    monkeypatch.setattr(chat_mod, "MCPManager", FakeMCP)
+    monkeypatch.setattr(chat_mod, "WORKSPACE", ws1)
+
+    hub, srv = env["hub"], env["srv"]
+    repo = key1
+    url = f"ws://127.0.0.1:{srv.port}/ws/instance/{repo}"
+    th = threading.Thread(target=chat_mod.hub_main, args=(url,), daemon=True)
+    th.start()
+    try:
+        # 等实例注册上线
+        t0 = time.time()
+        while time.time() - t0 < 40:
+            h = hub.instances.get(repo)
+            if h is not None and h.online:
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail("headless 实例 40s 内未完成桥注册")
+        assert hub.instances[repo].online
+        st = hub.status(repo)
+        assert st["model"] == "fake-model"   # hello 带上来了
+        # rpc 往返：页面发 list_sessions → 桥 → _handle_user_input（共用 handler）→ sessions 事件回页面
+        page = srv.submit(srv._page_client(repo), timeout=10)
+
+        async def scenario():
+            await _collect(page, lambda d: d.get("type") == "system", timeout=10)
+            await page.send_json({"action": "list_sessions"})
+            got = await _collect(page, lambda d: d.get("type") == "sessions", timeout=20)
+            names = [x.get("name") for x in (got.get("names") or [])]
+            assert "hl" in names, names
+            # 离线 action 之外的不支持提示路径：current_history 在线时走桥（实例应答 session_history）
+            # —— headless 假 agent 无 session，_handle_user_input 的 current_history 会炸 →
+            #    实例侧兜底 rpc_resp system 异常提示（链路本身通即可）
+            await page.send_json({"action": "get_config"})
+            resp = await _collect(page, lambda d: d.get("type") in ("config", "config_scoped", "system"),
+                                  timeout=20)
+            assert resp
+        srv.submit(scenario(), timeout=90)
+        await_page_close = page.close()
+        srv.submit(await_page_close, timeout=10)
+    finally:
+        # shutdown 优雅退出：hub stop → 实例收 shutdown → hub_main 线程结束
+        #（注意走 srv.submit——run_coroutine_threadsafe 到 hub loop；hub 对象自身无 submit）
+        try:
+            srv.submit(hub.stop_instance(repo), timeout=20)
+        except Exception:
+            pass
+        th.join(timeout=20)
+        # 兜底：线程仍在 → 强杀不了（同进程），标记失败即可（daemon 线程不阻 pytest 退出）
+        assert not th.is_alive(), "hub_main 未在 shutdown 后 20s 内退出"
+    # sink 已清除
+    assert srv_mod._bridge_sink is None

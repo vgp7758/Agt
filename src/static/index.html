@@ -574,7 +574,12 @@ function connectWS(){
   // 协议自适应（2026-09-13·CNB HTTPS 反代实测报 Mixed Content）：页面经 HTTPS 反代
   // （如 https://xxx.cnb.run）打开时必须用 wss://——边缘代理终结 TLS 后转容器内 ws。
   // rag.html / workflow_debug.html 早就是自适应写法，本页此前硬编码 ws:// 是漏网。
-  ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);
+  // 双形态（p_a5937f79）：hub 代服务本页时注入 window.__AGT_HUB__={repo,...} →
+  // 走 hub 页面 WS（/ws/page/<repo>，hub 全权转发页面↔实例 + 离线历史）；
+  // 直连实例 HTTP 模式无注入 → 原样 /ws。事件格式两形态一致，onWSMessage 零改动。
+  const _hub = window.__AGT_HUB__ || null;
+  const _wsPath = _hub ? `/ws/page/${encodeURIComponent(_hub.repo)}` : '/ws';
+  ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}${_wsPath}`);
   // URL 路由 /agents/<agent_id>：优先级高于 sessionStorage——分享/收藏的专属页链接直接落位
   // （页面内切换时代码在 agentSel change 里同步写 URL，刷新后本行把它转回交互目标）
   try{

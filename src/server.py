@@ -112,6 +112,13 @@ def _broadcast(ev: dict):
                 _reg.mark_active(aid)
             except Exception:
                 pass
+    # hub 桥模式出口（p_a5937f79）：实例无 _clients——事件经 sink 上行 hub 注册 WS。
+    # 放在「无 WS 客户端即 return」之前：桥模式下这是唯一出口。sink 实现方自保线程安全。
+    if _bridge_sink is not None:
+        try:
+            _bridge_sink(ev)
+        except Exception:
+            pass
     if not _clients:
         return
     global _seq
@@ -148,6 +155,20 @@ def _broadcast(ev: dict):
 
 # 公开接口别名：chat.build_agent 用它作 Agent.on_event（无 WS 客户端时 no-op，纯 CLI 零开销）
 broadcast = _broadcast
+
+
+# ===== transport 层抽离（实例 Hub 桥模式，p_a5937f79 步骤 4）=====
+# _bridge_sink：hub 连接模式（chat.py --hub）注入的传输无关出口——实例不绑 HTTP server，
+# _broadcast 的事件除 _clients 外全部经 sink 上行 hub（注册 WS）。HTTP 模式 sink=None 零开销。
+# 路由 handler 共用：hub 模式直接复用 _handle_user_input（ws 参数换成捕获 _send 输出的适配器，
+# 见 chat.py _BridgeWSAdapter）——同一套处理代码，杜绝双实现漂移。
+_bridge_sink = None
+
+
+def set_bridge_sink(fn):
+    """注入/清除桥出口（fn(ev_dict)，可从任意线程调用——实现方需自行线程安全）。"""
+    global _bridge_sink
+    _bridge_sink = fn
 
 
 async def _send(ws: WebSocket, obj: dict):

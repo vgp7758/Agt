@@ -1,0 +1,145 @@
+# 实例 Hub（子进程无端口形态）· 机器级单例管理面（2026-12-11，用户裁定第三版，施工牌 p_a5937f79）
+
+> 一句话：机器级单例 hub（默认 `0.0.0.0:9100`，唯一监听端口）以**子进程**形态管理各 repo 的
+> agt 实例——实例不再各自绑端口，由 hub 拉起并以"hub 连接模式"出站 WS 注册；页面↔hub 走
+> HTTP/WS，hub↔实例走桥 WS 双向转发；消息激活拉起、启停全手动、离线历史 hub 直读。
+>
+> 实现：`src/instance_hub.py`（单文件常驻）+ `src/chat.py --hub`（实例 headless 形态）+
+> `src/server.py` transport 层（`set_bridge_sink`）+ `src/static/hub.html`（管理页）。
+> 冒烟：`test/test_instance_hub.py`（6 用例隔离全绿）。
+
+## 形态总览
+
+```
+浏览器（hub 形态页面 /<fixed-dir>/，注入 window.__AGT_HUB__）
+   │  HTTP / WS /ws/page/<repo>
+   ▼
+InstanceHub（aiohttp，9100，机器级单例）
+   │  桥 WS /ws/instance/<repo>（hello/event/rpc_resp ⇄ send_message/rpc/shutdown）
+   ▼
+agT 实例子进程（chat.py --hub …，headless：不绑 HTTP server，agent 主循环照常）
+```
+
+- **无端口实例**：实例由 hub `subprocess` 拉起（`python chat.py --hub ws://127.0.0.1:9100/ws/instance/<fixed-dir> --workspace <path>`，cwd=workspace，Windows CREATE_NO_WINDOW）。`--workspace` 在 chat.py 模块顶部**任何重量级 import 之前**早期 chdir——`real_tools.WORKSPACE`/`session.REPOS_DIR` 都是 import 期快照，晚 chdir 全指错。
+- **消息激活**：页面向某 repo 发消息时 hub 才拉起对应实例（等 hello 注册，超时 120s；冷启典型 10-60s，页面先显"🚀 正在唤醒…"）。
+- **不自动杀**：启停全手动（hub 管理页按钮 / `POST /api/instances/<id>/start|stop`），无 idle 回收（用户裁定）。stop = 桥内 shutdown 优雅退 → 3s 不退 terminate → 再 3s 不退 kill。
+- **注册表真源**：扫 `repos_root()`（~/.agt/repos/*，目录名 = workspace 路径编码，`session._repo_key` 同规则：`D:\AI_Usings\Agt` → `D--AI_Usings-Agt`）+ `_origin.txt`（编码真值，解码优先）+ `~/.agt/hub/state.json`（repo→pid/last_active/mode 持久化，**无端口池**——用户裁定取消）。手工 HTTP 模式实例只登记（`POST /api/instances/<id>/register`）不重复拉起。
+- **并发安全**：per-repo `asyncio.Lock`（同 repo 并发激活只拉一次；Lock 不可重入——`send_message` 激活链持锁直调 `_start_instance_locked`，不得走公开入口二次抢锁）；拉起前探活（桥 online / proc 存活 / state.json pid）防重复。
+
+## 桥协议（hub↔实例注册 WS 上的 JSON 帧）
+
+完整 schema 见 `instance_hub.py` 模块 docstring（唯一真源）。要点：
+
+| 方向 | type | 语义 |
+|---|---|---|
+| 实例→hub | `hello` | 首帧注册（repo/workspace/pid/version/model/models/first_run）；hub 标 online、唤醒 start 等待者 |
+| 实例→hub | `event` | agent 事件流——**复用 server.py 现有事件 JSON 格式**，前端渲染代码零改动 |
+| 实例→hub | `rpc_resp` | 对 `rpc` 的响应（`_handle_user_input` 经 `_send` 适配器产出的事件对象），hub 按 rid 定向回发发起页面 |
+| 实例→hub | `ping`/`pong`、`bye` | 30s 应用层心跳；优雅退出预告 |
+| hub→实例 | `send_message` | 用户消息注入（转 raw 帧走 `_handle_user_input`，忙闲路由/斜杠命令/@派活全复用） |
+| hub→实例 | `rpc` | 页面 WS 的 JSON action 帧原样分发（rid/raw/page_id） |
+| hub→实例 | `shutdown` | 优雅停机（work_q 哨兵 + agent.shutdown 后退出） |
+
+稳定性：aiohttp WS 级 heartbeat=30 + 应用层 ping；实例断连 5s 重连（重发 hello）；hub 侧
+`proc.wait()` 任务感知子进程退出 → 清理句柄 + 页面断连提示。
+
+## transport 层抽离（杜绝双实现漂移）
+
+设计红线是"HTTP 模式与 hub 桥模式共用同一套 handler"。落地为**最小抽离**而非大重构：
+
+- `server._handle_user_input(ws, agent, raw, queue, loop, registry, client)` 本来就与
+  aiohttp/FastAPI 解耦（只依赖传入的 `ws.send_text`）——hub 模式直接复用它，`ws` 参数换成
+  `_BridgeWSAdapter`（捕获 `_send` 输出 → 经 `rpc_resp` 上行 hub）。页面全部 action
+  （insert_message/load_session/current_history/expand_history/approval_response/spec_decision/
+  switch_agent/…）在桥模式下**免费全量可用**，零复制。
+- 事件广播：`server.set_bridge_sink(fn)` 注入传输无关出口——`_broadcast` 在「无 WS 客户端
+  即 return」**之前**先过 sink（hub 模式下 sink 是唯一出口；HTTP 模式 sink=None 零开销）。
+- 实例侧全局注入态与 `start_server` 同款（`_agent/_work_q/_state/_workspace`），worker 线程、
+  inbox 泵、信号兜底与 web_main 一致；唯独不 start_server / 不开浏览器 / 不跑渲染环。
+- P0 之外：hub 对未桥接的 `/api/*` 一律 501 `{"error": "hub 形态不支持…（P1 桥接待办）"}`。
+
+## 离线历史 reader（实例没启动也能看）
+
+`GET /api/history?repo=X[&session=Y]`：hub 进程内**惰性** import `session`，走
+`Session.load`（惰性化链路）+ `to_history`——与活实例同一份渲染代码；分档切片口径对齐
+`server._history_event`（当前档 + `_HIST_INITIAL=60` 兜底 + favorites）。小 LRU（3 session，
+键含 events/meta mtime——盘上变了自动失效）。重活经 `asyncio.to_thread` 不堵事件循环；
+冷态大会话最坏十几秒，前端走 loading 提示。页面离线时发 `current_history` 同样走这条链路
+（hub 直接渲染回页面，实例全程不用醒）。
+
+## 消息激活链（P0 闭环）
+
+页面文本 → hub 查注册表 → 未跑则拉起子进程（等 hello ≤120s）→ 消息经桥 WS 注入
+（`_handle_user_input` 文本路径：忙→插话队列 / 闲→work_q 开新轮）→ 事件流经 sink→桥→
+hub→页面 WS 原样回传。审批请求（approval_request 事件 + approval_response action）同链路
+双向转发，无需特判。
+
+## WebUI 双形态兼容（同一份 index.html）
+
+- hub 代服务 `src/static`：`/` → `hub.html` 管理页；`/<fixed-dir>/[path]` → 实例页面
+  （index.html **注入 `window.__AGT_HUB__={repo,via}` 到 `</head>` 前**——必须早于主脚本
+  执行，connectWS 在解析期就读它；判重不能用"文本含 __AGT_HUB__"——探测代码自身引用它）。
+- 前端探测：`window.__AGT_HUB__` 存在 → WS 连 `/ws/page/<repo>`（hub 全权转发）；不存在 →
+  原样 `/ws` 直连。事件格式两形态一致，`onWSMessage` 零改动；发文本/审批/会话切换等全部
+  走同一套 `ws.send`——hub 侧拦截分发。
+- hub 形态下未桥接的 fetch（/api/status、/api/plugins、schedules/services/dash/设置页等）
+  收 501 → 前端既有容错降级（提示"直连模式可用"语义）；P1 再做管理端点桥接。
+- hub 另服务页面依赖的静态件：/icons/{name}、/api/i18n、/i18n/engine.js、/manifest.json。
+
+## hub 管理页（src/static/hub.html）
+
+repo 实例子进程列表卡（状态灯 online/进程在/离线 + pid + 内存(psutil) + 模型/版本 + 最近
+活跃）+ ▶启动/⏹停止按钮 + 🗂会话列表（`/api/sessions` 离线可读）+ 历史预览弹窗
+（`/api/history` 渲染轮次）+ 底部激活发消息条（选 repo → `POST /api/instances/<id>/message`，
+离线自动唤醒）+ "打开实例页面 ↗"（`/<fixed-dir>/`）。3s 轮询刷新。
+
+## CLI 入口
+
+`agt hub [--port 9100] [--host 0.0.0.0]`（chat.main 分流，对齐 `agt mcp`/`agt plugin` 先例）。
+常驻不自动退出——它管子进程生命周期，空闲自关会造成实例孤儿。子进程日志落
+`~/.agt/hub/logs/<repo>.log`（拉起超时可查）。
+
+## 与 vector_hub 的分工（两个"hub"互不相干）
+
+| | instance_hub（本页） | vector_hub |
+|---|---|---|
+| 管什么 | agt **实例进程**生命周期 + 页面↔agent 转发 | 全机共用一份 **embedding 模型**（HTTP 无状态 /embed） |
+| 形态 | 常驻（子进程管理者，不自关） | 空闲自关（idle-timeout，无连接可探活） |
+| 协议 | 桥 WS 双向（事件流/消息注入/rpc） | HTTP 请求-响应 |
+| 端口 | 9100（唯一监听端口） | 8097（默认） |
+
+## P1 待办（本期红线外，引用 2026-12-11 讨论结论）
+
+1. **管理端点桥接**：schedules/services/dash/设置页等 `/api/*` 经桥 rpc 转发到实例
+   （P0 一律 501 提示"直连模式可用"）。
+2. **自动回收/idle 杀**：用户裁定本期全手动；若做，需先解决"agent 空闲时仍有
+   schedule/services/bg_task 状态"的误杀判据（今日讨论：空闲≠可杀，碎片残留问题）。
+3. **turn 级休眠/轮边界释放**：前轮讨论结论——hub 路线成立（本页落地）后再议。
+4. 桥模式限制（已知、可接受）：子 Agent 事件的 target 过滤退化为全页面广播（hub 模式
+   `_clients` 恒空）；页面重连无事件重放（前端 current_history 重取兜底）；watchdog
+   未接入 headless 形态。
+5. **端口冲突**：dashboard（`agt-web --dashboard`）默认也是 9100——同机共存需错开
+   `--port`（本期未做互斥探测）。
+
+## 验证（2026-12-11 施工轮）
+
+- 冒烟 6/6：注册表扫描解码 / start-stop-status（重复拉起防护+并发只拉一次+manual 不重拉）/
+  离线历史渲染（events+meta → to_history 断言）/ 消息激活转发闭环（mock 实例子进程回声）/
+  桥 WS 断连清理（offline + 页面提示 + 可再唤醒）/ headless 桥循环（mock agent：
+  rpc list_sessions 经 `_handle_user_input` 共用链路往返 + shutdown 优雅退出）。
+- 回归：cache_boundaries / reasoning_db / reasoning_condense / toollog_db / toollog_shared /
+  lazy_memory / insert_message_images / remote_msg_dedup / tier_shape_split / team_recent_first
+  全绿（34 passed）。
+- playwright 双形态：hub 形态（管理页 401 repo 卡片渲染；`/<repo>/` 页面 WS 连上
+  `/ws/page/<repo>`、**离线历史真实渲染** 2617 轮会话最新 13 轮）；直连形态（无注入、WS
+  URL 原样 `/ws`、无新增 JS 错误）。
+- 施工期修掉的三个实锤 bug：① `ws_instance` 替换 start 等待中的句柄致 ready 事件错位
+  （30s 假超时）；② `send_message` 持锁再调 `start_instance` 二次抢同一把不可重入 Lock →
+  激活链死锁；③ `__AGT_HUB__` 注入 `</body>` 前晚于主脚本执行 → 探测永远 null（改注入
+  `</head>` 前）。
+
+## 相关页面
+
+- architecture/multi-instance.md（remote_* 跨机组网——hub 只管本机子进程，跨机仍走 remote）
+- architecture/overview.md（系统总览）
+- 统一看板 dashboard（architecture/multi-instance.md「统一看板」节）——管理面另一形态，端口冲突见 P1-5

@@ -4,7 +4,7 @@
 > 就可以给引擎添加一些 DIY 功能（比如在前端加个按钮？给后端增加某种规则？），可能需要定义 install
 > 版可用于动态处理的 SDK」。
 > 参照系：DeepSeek Harness（dsh，tmp/deepseek-harness 本地源码调研）。
-> **状态：P0+P1 已实装落地（提案当日收官，2026-10-14）**——见文末「落地」节；四问已全裁定。设计全文：[docs/plugin-sdk-design.md](../../docs/plugin-sdk-design.md)。
+> **状态：P0+P1 已实装落地（提案当日收官，2026-10-14）**——见文末「落地」节；四问已全裁定。设计全文：[docs/plugin-sdk-design.md](../../../docs/plugin-sdk-design.md)。
 
 ## 定位：不重写内核，加聚合层
 
@@ -109,7 +109,7 @@ AgtPlugin.api.post('/api/my/echo', {...})                  // 带回调 token �
 | 2 PluginAPI + 可逆撤销 | ✅ 同上单文件；接线 src/agent.py / chat.py / commands.py |
 | 3 /api/plugins + 静态服务 + 前端注入器 + 三席位 | ✅ src/server.py + src/static/index.html |
 | 4 CLI 子命令 + 设置页 tab | ✅ `agt plugin` CLI 落地；设置页 tab 未做（`/plugins` 命令先行） |
-| 5 开发指南 + 模板插件 + wiki | ✅ docs/plugins.md + demo [.agent/plugins/example-hello/](../../.agent/plugins/example-hello/manifest.yml) + 本页 |
+| 5 开发指南 + 模板插件 + wiki | ✅ docs/plugins.md + demo `.agent/plugins/example-hello/`（已退役删除） + 本页 |
 
 规模：引擎层 6 文件（新增 src/plugins.py + 5 处接线）+ 前端 SDK + demo + 文档；`/restart` 生效。
 
@@ -120,7 +120,7 @@ AgtPlugin.api.post('/api/my/echo', {...})                  // 带回调 token �
 1. **工具投影污染** → ✅ 裁定：manifest 增 `exposed_to_llm` 键——`false` 时注册工具 hidden（不进 LLM 工具投影，不占 SYSTEM token，只给前端/命令用）
 2. **repo 级 vs 全局级优先级** → ✅ 裁定：**repo 级覆盖全局级**（同名插件），同 main.yml 双份管理语义
 3. **插件文案 i18n** → ✅ 裁定：**不纳入** dict.json 体系，frontend.js 文案插件自带
-4. **信任模型显式化** → ✅ 裁定：**全信任**（同 `.agent/tools/`、Obsidian）——目录内代码被 import 执行，不做 JS 沙箱、manifest 不设权限声明；在 [docs/plugins.md](../../docs/plugins.md) 显式写明安全模型
+4. **信任模型显式化** → ✅ 裁定：**全信任**（同 `.agent/tools/`、Obsidian）——目录内代码被 import 执行，不做 JS 沙箱、manifest 不设权限声明；在 [docs/plugins.md](../../../docs/plugins.md) 显式写明安全模型
 
 ## 落地：P0+P1 全链路实装（2026-10-14，提案当日收官）
 
@@ -400,7 +400,7 @@ src/plugins.py 新增播种函数（与 `seed_default_skills` 同款模式），
 
 
 - 实装核心：src/plugins.py（引擎层接线 5 处：agent.py / chat.py / commands.py / server.py / index.html，见上文「落地」节）
-- 开发指南：[docs/plugins.md](../../docs/plugins.md)（插件目录约定 + PluginAPI + AgtPlugin + 安全模型声明）；设计全文：[docs/plugin-sdk-design.md](../../docs/plugin-sdk-design.md)
+- 开发指南：[docs/plugins.md](../../../docs/plugins.md)（插件目录约定 + PluginAPI + AgtPlugin + 安全模型声明）；设计全文：[docs/plugin-sdk-design.md](../../../docs/plugin-sdk-design.md)
 - [workspace 播种](../features/workspace-seeding.md) — seed_dir_docs 播种管道：随包插件 README（src/dir_docs/plugins.md，见上文「开发文档播种」节）与其余 5 份目录说明同管道分发到各 repo；main.yml【扩展点·特殊目录】索引同见上文
 - 示例插件进阶档 [record · 页面录屏](../features/record-plugin.md)（2026-10-16，三桥进阶：状态机 + user activation + 大 blob 回传）；其余五例见上文「示例插件六实用例」表
 - 首个全局层自用实战件 [voice-input · 语音输入](../features/voice-input.md)（2026-11-24，`~/.agt/plugins/`，不进仓库）——`position:'input'` 席位 + ASR SSE 中继 + 页面级事件 `agent_id=""`；调试中顺带修出路由 reload 接管（见上文后记）
@@ -409,4 +409,10 @@ src/plugins.py 新增播种函数（与 `seed_default_skills` 同款模式），
 - [工作流引擎与钩子](workflow-hooks.md) — 钩子=固定挂点的工作流；插件 on_tool_pre/post=代码级 waterfall 拦截链
 - [fabDock](../features/fab-dock.md) — addButton 的首个挂载席位；[WebUI 工具表单](../features/tool-form.md) — 插件 register_tool 的工具箱消费端
 - [架构总览](overview.md)
+
+## 插件 sys.path 污染是合法模式——引擎侧以 import 顺序自保（2026-12-11，SY_Keys steamkey 实锤）
+
+插件 backend 为 import 项目自身模块而 `sys.path.insert(0, workspace根)`（如 steamkey 插件 import keyledger）是**合法且常见**的模式，SDK 不该禁。风险在引擎侧：若 workspace 根存在与引擎模块**同名**的文件（如 server.py），晚于插件加载的 `import server` 会被 PathFinder 命中影子副本——实例启动即崩（详见 [实例 Hub 后记三](instance-hub.md)）。
+
+**防御纪律**：引擎进程内对关键模块（server/session/agent 等）的 import 必须**早于插件加载**（build_agent），钉进 `sys.modules` 后免疫一切后续 sys.path 污染。web_main 天然满足此顺序（from server import 在 build_agent 前）；hub_main 曾因 import 放晚中招（commit fb2a8e5 修复）。新增 headless/CLI 入口时须核对这一顺序。
 

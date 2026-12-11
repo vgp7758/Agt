@@ -176,6 +176,37 @@ worker 交付后主 Agent 独立复核四项全过，本轮收官：
 - `test_instance_hub` 冒烟 6/6（改后重跑）；排序逻辑单测：活跃 999s / 100s / 从未活跃三 repo → `['repo-c', 'repo-a', 'repo-b']` ✅。
 - 提交只含 `src/instance_hub.py`——工作区并行流 38 文件零卷入。
 
+## 后记三：实例启动即崩 offline——插件 sys.path 污染 × hub_main 晚 import server 命中影子副本（2026-12-11，用户实锤，commit fb2a8e5）
+
+用户报告「启动 agent 后不一会儿又 offline 了」。崩溃日志实锤：`AttributeError: module 'server' has no attribute 'set_bridge_sink'`（chat.py hub_main，两次启动都崩在此）→ 实例启动即崩 → hub `_watch_exit` 感知进程死亡 → 标 offline。
+
+### cwd 排除（先澄清）
+
+cwd **确实传了**（instance_hub.py spawn `kwargs = {"cwd": str(workspace), …}`），但与本案无关——Python 脚本模式下 cwd 不进 sys.path（`sys.path[0]` = 脚本目录）。最小探针实验：完全复现 spawn 条件（cwd=D:\AI\SY_Keys、脚本在 dev src）跑裸 `import server`——解析正确。真凶不在启动环境，在**进程内执行顺序**。
+
+### 污染链（四步）
+
+1. hub_main 的 `build_agent` 加载插件 → SY_Keys 的 **steamkey 插件** backend.py 执行 `sys.path.insert(0, workspace根)`（为 import keyledger 等项目模块——**合法插件行为，不该禁**）；
+2. workspace 根**恰好有个同名 `server.py`**（steamkey 自己的 FastAPI 服务，无 `set_bridge_sink`）；
+3. hub_main 的 `import server as _srv` 在 **build_agent 之后** → PathFinder 按 sys.path 顺序扫，sys.path[0] 已被 insert 成 workspace → **命中影子副本** → AttributeError → 进程崩；
+4. hub 感知子进程退出 → offline。
+
+最小污染实验复现：模拟 `sys.path.insert(0, workspace)` 后再 import → `server.__file__` 指向 workspace 影子副本、`has set_bridge_sink: False` ✅ 机制坐实。
+
+### 为什么 web 模式天然免疫
+
+web_main 的 `from server import …` 在 build_agent **之前**——server 先钉进 `sys.modules`，插件之后怎么污染 sys.path 都不影响（`sys.modules` 命中即短路，PathFinder 不再出手）。hub_main 是新写的 worker 代码，import 放晚了，没对齐 web 模式的顺序。
+
+### 修复（commit fb2a8e5，已推送）
+
+`src/chat.py` hub_main 顶部（MCP/build_agent 之前）提前 `import server as _srv` 钉住 sys.modules，附注释说明原委；下方原 import 处改为复用 `_srv`。
+
+### 验证与附带说明
+
+- e2e：hub API start SY_Keys → **30s 注册 online=true**（pid 556、模型、内存），20s 后二次核查仍在线——越过原崩溃点。
+- ⚠️ **修复在实例侧即时生效**（chat.py 每次 spawn 现读磁盘）；但**常驻 hub 进程需重启**才能加载 hub 侧新代码（当时 hub pid 6812 仍跑旧版——`/api/instances` 返回字母序而非后记二的 last_active 倒序即为佐证）。
+- 诊断手法沉淀：疑似 import 解析问题 → 最小污染实验（复现 sys.path 条件直接验证 `module.__file__`），比读代码猜测快得多。
+
 ## 相关页面
 
 - architecture/multi-instance.md（remote_* 跨机组网——hub 只管本机子进程，跨机仍走 remote）

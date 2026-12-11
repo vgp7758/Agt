@@ -827,6 +827,11 @@ class InstanceHub:
             d = None
         if isinstance(d, dict) and d.get("action"):
             action = d.get("action")
+            # WS 保活回声（2026-12-11 半开连接根治）：hub 直答不占桥带宽、离线态也不惊动实例；
+            # 前端看门狗 45s 无任何帧（含此 pong）才判半开重连
+            if action == "ping":
+                await _safe_send(c.ws, {"type": "pong"})
+                return
             if online:
                 self._rid_seq += 1
                 rid = f"p{c.pid}_{self._rid_seq}"

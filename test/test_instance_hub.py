@@ -550,3 +550,28 @@ def test_hub_plugins_assets(env, tmp_path, monkeypatch):
     with get("/api/plugins") as r:
         data = json.loads(r.read())
     assert all(p["name"] != "demo-icon" for p in data["plugins"])
+
+def test_hub_page_ping_pong(env):
+    """WS 保活回声（2026-12-11 半开连接根治）：页面 ws 发 {"action":"ping"} →
+    hub 直答 {"type":"pong"}（不占桥带宽、离线态也不惊动实例）。前端看门狗
+    45s 无任何帧才判半开重连，此 pong 是空闲期的摸头帧。"""
+    import urllib.request
+    hub, srv = env["hub"], env["srv"]
+
+    async def scenario():
+        ws = await srv._page_client(env["key1"])   # 离线态页面 ws
+        try:
+            await ws.send_json({"action": "ping"})
+            got = None
+            for _ in range(10):
+                m = await ws.receive(timeout=5)
+                if m.type != WSMsgType.TEXT:
+                    continue
+                d = json.loads(m.data)
+                if d.get("type") == "pong":
+                    got = d
+                    break
+            assert got is not None, "ping 未在 5s 内收到 pong"
+        finally:
+            await ws.close()
+    srv.submit(scenario(), timeout=30)

@@ -567,8 +567,40 @@
 // ===== WS 连接管理（支持自动重连）=====
 let ws = null;
 let firstConnect = true;
-let autoReconnect = localStorage.getItem('autoReconnect') === 'true';
+// 自动重连默认开（2026-12-11 用户实锤：此键全页无写入点——恒 false，连接断后永不重连，
+// 表现为"后端还在跑、前端不刷新"。改为 opt-out：除非显式存 'false'）
+let autoReconnect = localStorage.getItem('autoReconnect') !== 'false';
 let reconnectTimer = null;
+// ===== WS 保活看门狗（2026-12-11 半开连接根治）=====
+// 机制：前端每 15s 发应用层心跳 {"action":"ping"}（服务端/hub 回 {"type":"pong"}——
+// 发送通路+接收通路双向验活）；onmessage 任何帧都摸头 _wsLastMsg。45s 无任何服务端
+// 帧 → 判定半开（close 帧走不到浏览器、onclose 永不触发的死区）→ 主动废弃旧连接
+// 立即重连。后台页（document.hidden）暂停判定与心跳（浏览器节流会假阳性），回前台
+// 立即补发一次心跳校验。直连形态服务端另有 30s 应用层 _ping 兜底摸头。
+let _wsLastMsg = 0;
+let _wsLastPing = 0;
+let _wsWatch = null;
+
+function _wsWatchdog(){
+  if(_wsWatch) clearInterval(_wsWatch);
+  _wsWatch = setInterval(()=>{
+    if(!ws || ws.readyState !== 1){ return; }   // 非当前连接/已断：重连路径自理
+    if(document.hidden){ return; }              // 后台页：不心跳不判定，回前台补查
+    const now = Date.now();
+    if(now - _wsLastMsg > 45000){               // 半开死区：主动换连接
+      try{ ws.onclose = null; ws.close(); }catch(e){}
+      connectWS();                              // 立即重连，不等 3s 退避
+      return;
+    }
+    if(now - _wsLastPing > 15000){
+      _wsLastPing = now;
+      try{ ws.send(JSON.stringify({action:'ping'})); }catch(e){}
+    }
+  }, 5000);
+}
+document.addEventListener('visibilitychange', ()=>{
+  if(!document.hidden && ws && ws.readyState === 1){ _wsLastPing = 0; }  // 回前台：立即补心跳
+});
 
 function connectWS(){
   // 协议自适应（2026-09-13·CNB HTTPS 反代实测报 Mixed Content）：页面经 HTTPS 反代
@@ -597,6 +629,8 @@ function connectWS(){
   // 后端空闲则复位 busy（防 stuck busy 把后续消息全判成插话）
   try{ _verifyBusy().then(rb=>{ if(!rb && busy){ setBusy(false); curTurn=null; } }); }catch(e){}
     setOnline(true);
+    _wsLastMsg = Date.now(); _wsLastPing = 0;
+    _wsWatchdog();
     // 无论首次连接还是断线重连，都请求当前内存中的 session 历史——
     // 新设备/新浏览器连上来时也能看到正在进行的会话。
     // 带 target：后端按本客户端的交互目标返回对应 Agent 的历史（重连/刷新后恢复视图）
@@ -604,6 +638,7 @@ function connectWS(){
     firstConnect = false;
   };
   ws.onclose = ()=>{
+    if(_wsWatch){ clearInterval(_wsWatch); _wsWatch = null; }
     setOnline(false);
     if(autoReconnect){
       inp.placeholder = '连接断开，3 秒后自动重连…';
@@ -613,7 +648,7 @@ function connectWS(){
     }
   };
   ws.onerror = ()=>setOnline(false);
-  ws.onmessage = onWSMessage;
+  ws.onmessage = (ev)=>{ _wsLastMsg = Date.now(); onWSMessage(ev); };  // 任何帧都摸头（含 pong/_ping）
 }
 
 const msgArea = document.getElementById('msgArea');

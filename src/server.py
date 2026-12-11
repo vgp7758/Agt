@@ -3152,6 +3152,11 @@ async def _handle_user_input(ws, agent, raw, queue, loop, registry, client=None)
         _d = json.loads(raw) if raw.lstrip().startswith("{") else None
     except Exception:
         _d = None
+    # WS 保活回声（2026-12-11 半开连接根治）：前端看门狗每 15s 发心跳，回 pong 证明
+    # 发送+接收双通路存活；不回则前端 45s 无帧判半开主动重连
+    if isinstance(_d, dict) and _d.get("action") == "ping":
+        await _send(ws, {"type": "pong"})
+        return
     if isinstance(_d, dict) and _d.get("action") == "restore":
         # 走 work_q → worker 线程执行：print 到 CLI + 广播 session_history 给所有 WS 客户端
         _sha = _d.get("sha", "")

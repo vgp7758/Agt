@@ -1058,6 +1058,19 @@ def hub_main(hub_url: str):
     _srv._state = state
     _srv._workspace = WORKSPACE
     agent._work_q = work_q
+    # 插件后端路由挂载（用户实锤 2026-12-11：hub 模式 media5060 按钮 404）——与
+    # start_server 同款（server.py L4093）：hub_main 无端口不起服务，register_route
+    # 时 _RT.attached_app 恒 None → 插件路由只进登记表、从没挂上 FastAPI app（不止
+    # media5060——feedback/record/screenshot/webide 的后端路由全悬空，只因 hub 页面
+    # 此前点不到才没暴露）。attach 后：① 存量路由全挂 ② 后续 register_route 即时挂
+    # （/reload plugins 的新路由也生效）。P1 HTTP 桥转发的 TestClient 打的就是这个 app。
+    try:
+        import plugins as _plugins
+        _n = _plugins.attach_routes(_srv.app)
+        if _n:
+            print(f"[plugins] 已挂载 {_n} 条插件路由（hub 模式）")
+    except Exception as _e:
+        print(f"[plugins] ⚠️ 插件路由挂载失败：{type(_e).__name__}: {_e}")
     _install_signal_handlers(agent, work_q)
     # inbox → work_q 后台泵（与 web 模式同款）
     threading.Thread(target=_make_inbox_pump(agent, work_q, state), daemon=True).start()

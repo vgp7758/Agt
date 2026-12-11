@@ -107,8 +107,9 @@ repo 实例子进程列表卡（状态灯 online/进程在/离线 + pid + 内存
 
 ## P1 待办（本期红线外，引用 2026-12-11 讨论结论）
 
-1. **管理端点桥接**：schedules/services/dash/设置页等 `/api/*` 经桥 rpc 转发到实例
-   （P0 一律 501 提示"直连模式可用"）。
+1. ~~**管理端点桥接**~~：✅ 已落地（2026-12-11，commit d39d834）——未注册 `/api/*` 经
+   **HTTP 桥转发**（Referer 定位 repo → 在线实例进程内执行 → rid 回填发起页面）接管，
+   P0 的 501 一刀切 `api_fallback` 已删；见后记六。
 2. **自动回收/idle 杀**：用户裁定本期全手动；若做，需先解决"agent 空闲时仍有
    schedule/services/bg_task 状态"的误杀判据（今日讨论：空闲≠可杀，碎片残留问题）。
 3. **turn 级休眠/轮边界释放**：前轮讨论结论——hub 路线成立（本页落地）后再议。
@@ -270,6 +271,61 @@ hub_main 作为 web_main 的「无端口精简版」，凡是 web_main 有的启
 1. **状态恢复逻辑必须先查内存活句柄**——恢复是"没有才补"的兜底，不是"有也替换"的覆写；
 2. 被 3s 轮询端点调用的全量 scan 必须**幂等合并**，不得有破坏性副作用；
 3. 「慢」与「死」要分开判：活性检测只在**进程死亡**时快速失败，装配慢给足预算。
+
+## 后记六：P1 HTTP 桥转发——hub 未注册 /api/* → Referer 定位 repo + 在线实例进程内执行 + 回填（2026-12-11，用户实锤 media5060 按钮 501，commit d39d834；同日 6b521f7 启动崩溃修复）
+
+触发：用户在 hub 页点 media5060 插件按钮（🖥 弹资源管理器开 `\\192.168.0.106\media5060` 共享）→ `POST /api/media5060/open` 落 hub 旧 501 一刀切 `api_fallback`。本次把 P1 待办第 1 条落地为**通用 HTTP 桥转发**。
+
+### 机制（`src/instance_hub.py` + `src/chat.py`）
+
+```
+页面未注册 /api/* fetch
+  → hub 按 Referer 首段定位 repo（_referer_ws：未知 repo 先 scan() 兜底）
+  → 在线：请求打包 {"type":"http","rid","method","path","body_b64"} 上行桥 WS
+  → 实例侧 chat.py dispatch_http 对着进程内 FastAPI app 执行（_srv.app）
+  → 响应打包 {"type":"http_resp","rid","status","content_type","body_b64"} 下行
+  → hub 按 rid 从 _pending_http（Future 表，_http_seq 发号）回填发起页面
+  → 离线 / 缺 Referer：501 带唤醒提示文案
+```
+
+- 旧 501 一刀切 `api_fallback` 方法已删（留空档注释防误认）——同名后定义覆盖的隐患一并清除；
+- **大 payload 两处放宽**：`ws_instance` 的 `max_msg_size=256MB`（aiohttp 默认 4MB 会把 `/api/asset` 视频等大响应直接断帧）+ `run_app` 侧 `client_max_size=512MB`；
+- hub 自身已注册端点（管理页/离线历史等）不落此路径，桥转发只接未注册面。
+
+### 6b521f7 事故（自造，如实记录）
+
+把 `client_max_size` 误传给 `web.run_app`（它是 `web.Application` 的参数）→ **生产 hub
+启动即崩，9100 宕机约 2 分钟**。冒烟 11/11 全绿没抓到（测试夹具不走 `run_cli` 真实
+入口路径）。修复：挪到 `web.Application(client_max_size=…)` + 用真实入口重启验证。
+**教训：启动路径改动必须走真实入口冒烟再上生产——「测试绿 ≠ 能跑」。**
+
+### 验证
+
+- 新增 `test_hub_http_bridge`：在线 + Referer → 实例侧 echo（method/path/body 全对）/ 离线 → 501 / 缺 Referer → 501；
+- 冒烟 11/11 全绿；e2e：comfy 实例 `POST /api/status`、`GET /api/latest` 经桥 200 真数据。
+
+### 生效范围
+
+实例侧改动在 `chat.py` 启动路径——其它 repo 实例下次被 hub 拉起自动带上；hub 侧刷新即生效。
+
+## 后记七：hub 模式插件路由挂载补齐——attached_app 恒空致 register_route 静默不落（2026-12-11，commit d55d4c6）
+
+桥转发落地后 media5060 按钮从 501 变 FastAPI 格式 **404**——桥通了，但路由悬空（真因）：
+
+- **根因**：插件 `register_route` 只在 `attached_app` 非空时挂载，`attached_app` 只由 `start_server` 设置——hub_main 无端口不起服务，插件后端路由从没挂上过（feedback/record/screenshot/webide/media5060 全悬空，此前没人从 hub 页点按钮所以未暴露）；
+- **修复（commit d55d4c6）**：`hub_main` 补 `attach_routes(_srv.app)`（与 start_server 同款一行）；
+- **验证**：实例日志 `[plugins] 已挂载 14 条插件路由（hub 模式）`；经桥 `POST /api/media5060/open` → 插件真响应（`{"ok":false,"error":"未知子目录…（可选 comfyui/in/out）"}` 参数校验体，证明进了插件 handler）；
+- 机制详见 [插件 SDK](plugin-sdk.md) 同名章节。
+
+## 后记八：WS 保活回声——页面 ping 由 hub 直答 pong + 前端半开看门狗联动（2026-12-11，用户实锤「前端不刷新」，commit 103f025）
+
+用户实锤「跑着跑着前端不刷新、也没显示断线、emit 的消息收不到」——诊断指纹 = **半开连接死区**：TCP 路径已死但 close 帧走不到浏览器 → `onclose` 永不触发 → 状态点恒绿、重连永不启动、服务端广播全进僵尸连接。
+
+hub 侧配套（commit 103f025）：页面 WS 收到 `{"action":"ping"}` 由 **hub 直答** `{"type":"pong"}`——不占桥带宽、离线态也不惊动实例；前端看门狗（每 15s 心跳 / 45s 无帧判半开重连 / autoReconnect 改 opt-out 默认开）在共用的 index.html 里，两形态同源。
+
+完整机制、修复后时序、生效方式见独立页 **[WebUI WS 保活看门狗](../features/webui-ws-keepalive.md)**。
+
+验证：生产 hub 实测页面 ws 发 ping → 5s 内收 pong；冒烟新增 `test_hub_page_ping_pong`（离线态页面 ws），全绿 10/10。另确认桥循环（hub↔实例）本有 except + 5s 重连，健壮——盲区只在浏览器↔hub/服务端这一段。
 
 ## 相关页面
 

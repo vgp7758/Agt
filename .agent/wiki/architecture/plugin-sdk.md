@@ -416,3 +416,17 @@ src/plugins.py 新增播种函数（与 `seed_default_skills` 同款模式），
 
 **防御纪律**：引擎进程内对关键模块（server/session/agent 等）的 import 必须**早于插件加载**（build_agent），钉进 `sys.modules` 后免疫一切后续 sys.path 污染。web_main 天然满足此顺序（from server import 在 build_agent 前）；hub_main 曾因 import 放晚中招（commit fb2a8e5 修复）。新增 headless/CLI 入口时须核对这一顺序。
 
+## hub 模式插件路由挂载补齐——attached_app 恒空致 register_route 静默不落（2026-12-11，media5060 实锤，commit d55d4c6）
+
+`register_route` 只在 `attached_app` 非空时把插件后端路由挂到 FastAPI app，而
+`attached_app` 只由 `start_server` 设置——**hub 模式实例（`chat.py --hub`）不起 HTTP
+服务，插件后端路由从没挂上过**：feedback/record/screenshot/webide/media5060 等全部
+在 hub 形态悬空（页面点击即 404/501，只是此前没人在 hub 页点过这些按钮）。
+
+修复：`hub_main` 补 `attach_routes(_srv.app)`（与 `start_server` 同款一行）。
+
+- 排查背景与完整链路（P1 HTTP 桥转发如何把请求送进实例进程内 app）见
+  [实例 Hub · 后记六](instance-hub.md)；
+- 验证：实例日志 `[plugins] 已挂载 14 条插件路由（hub 模式）`；经桥 `POST
+  /api/media5060/open` → 插件真响应（含参数校验错误体）。
+

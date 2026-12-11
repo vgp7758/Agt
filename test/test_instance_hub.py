@@ -84,6 +84,18 @@ def main():
                                                   "text": "MOCK_ANS:" + str(d.get("text"))}})
                     elif t == "ping":
                         await w.send_json({"type": "pong"})
+                    elif t == "http":
+                        # P1 HTTP 桥转发 e2e：echo method/path/body（测 hub 侧转发与回填）
+                        import base64 as _b64
+                        await w.send_json({"type": "http_resp", "rid": d.get("rid"),
+                                           "status": 200,
+                                           "content_type": "application/json",
+                                           "body_b64": _b64.b64encode(json.dumps({
+                                               "echo_method": d.get("method"),
+                                               "echo_path": d.get("path"),
+                                               "echo_body": _b64.b64decode(
+                                                   d.get("body_b64") or "").decode("utf-8", "replace"),
+                                           }).encode()).decode()})
                     elif t == "shutdown":
                         await w.send_json({"type": "bye"})
                         break
@@ -550,6 +562,47 @@ def test_hub_plugins_assets(env, tmp_path, monkeypatch):
     with get("/api/plugins") as r:
         data = json.loads(r.read())
     assert all(p["name"] != "demo-icon" for p in data["plugins"])
+
+def test_hub_http_bridge(env):
+    """P1 HTTP 桥转发（用户实锤 2026-12-11：media5060 按钮 501）：未注册的 /api/* →
+    Referer 定位 repo → 在线实例桥转发 → 实例进程内执行 → 响应原样回页面；
+    离线/缺 Referer → 501 文案。hub 自身已注册端点不落此路径。"""
+    import urllib.request
+    import urllib.error
+    hub, srv = env["hub"], env["srv"]
+    base = f"http://127.0.0.1:{srv.port}"
+
+    async def scenario():
+        await hub.start_instance(env["key1"], timeout=30)
+    srv.submit(scenario(), timeout=60)
+
+    # ① 在线 + 带 Referer → 桥转发 echo（method/path/body 全对）
+    req = urllib.request.Request(base + "/api/media5060/open?x=1", data=b"sub=out",
+                                 method="POST",
+                                 headers={"Referer": f"{base}/{env['key1']}/",
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        assert r.status == 200
+        d = json.loads(r.read())
+    assert d["echo_method"] == "POST" and d["echo_path"] == "/api/media5060/open?x=1"
+    assert d["echo_body"] == "sub=out"
+
+    # ② 离线 repo → 501 文案（保留可唤醒语义）
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            base + "/api/whatever", headers={"Referer": f"{base}/{env['key2']}/"}), timeout=8)
+        raise AssertionError("离线 repo 未 501")
+    except urllib.error.HTTPError as e:
+        assert e.code == 501
+
+    # ③ 无 Referer（非实例页来源）→ 501
+    try:
+        urllib.request.urlopen(base + "/api/whatever", timeout=8)
+        raise AssertionError("无 Referer 未 501")
+    except urllib.error.HTTPError as e:
+        assert e.code == 501
+
+    srv.submit(hub.stop_instance(env["key1"]), timeout=15)
 
 def test_hub_page_ping_pong(env):
     """WS 保活回声（2026-12-11 半开连接根治）：页面 ws 发 {"action":"ping"} →

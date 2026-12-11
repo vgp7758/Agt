@@ -64,6 +64,7 @@ proc 存活 / state.json pid）防重复。
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -317,6 +318,8 @@ class InstanceHub:
         self.pages: dict[str, list[PageClient]] = {}    # repo → 页面客户端
         self._page_seq = 0
         self._rid_seq = 0
+        self._http_seq = 0                              # HTTP 桥转发序号（P1：api_fallback → 实例）
+        self._pending_http: "dict[str, asyncio.Future]" = {}   # rid → Future（http_resp 回填）
         self._exit_watchers: dict[str, asyncio.Task] = {}
         self._started = time.time()
         self._disk_la_cache: dict[str, tuple] = {}   # repo → (计算时刻, 磁盘活跃 mtime)
@@ -700,7 +703,9 @@ class InstanceHub:
 
     async def ws_instance(self, request: web.Request):
         repo = request.match_info["repo"]
-        ws = web.WebSocketResponse(heartbeat=30)
+        # max_msg_size 放宽到 256MB（P1 HTTP 桥转发的 http_resp 大响应——/api/asset 视频等；
+        # aiohttp 默认 4MB 会直接断帧）
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=256 * 1024 * 1024)
         await ws.prepare(request)
         info = self.repos.get(repo)
         h = self.instances.get(repo)
@@ -749,6 +754,11 @@ class InstanceHub:
                                 sent = True
                         if not sent and pid is not None:
                             pass   # 页面已走开：丢弃
+                    elif t == "http_resp":
+                        # P1 HTTP 桥转发回包：rid → Future 唤醒 api_fallback 的等待者
+                        fut = self._pending_http.pop(str(d.get("rid") or ""), None)
+                        if fut is not None and not fut.done():
+                            fut.set_result(d)
                     elif t == "ping":
                         await ws.send_json({"type": "pong"})
                     elif t == "bye":
@@ -972,11 +982,7 @@ class InstanceHub:
         except Exception:
             return web.json_response({"names": []})
 
-    async def api_fallback(self, request: web.Request):
-        return web.json_response(
-            {"error": "hub 形态不支持该端点（P1 管理端点桥接待办）——请直连实例模式使用",
-             "hub": True}, status=501)
-
+    # （旧 501 一刀切 api_fallback 已被下方桥转发版取代——同名后定义覆盖；此处留空档注释防误认）
     # ---------- 插件清单/资产（用户实锤 2026-12-11：实例页 dock 插件 icon 全空——
     # /api/plugins 与 /plugins-assets 落 api_fallback 501。插件清单与资产是纯磁盘态
     # （plugins_view/plugin_asset 只读 manifest 文件），hub 复用 plugins 模块同一套函数
@@ -996,6 +1002,58 @@ class InstanceHub:
             return info.workspace if info else None
         except Exception:
             return None
+
+    def _referer_repo(self, request: web.Request) -> str | None:
+        """Referer → repo key（HTTP 桥转发用：找在线实例要 repo 名，不只是 workspace）。"""
+        ref = request.headers.get("Referer") or ""
+        try:
+            first = urlsplit(ref).path.strip("/").split("/", 1)[0]
+            if not first or first in ("api", "plugins-assets", "static", "i18n", "icons"):
+                return None
+            if first not in self.repos:
+                self.scan()
+            return first if first in self.repos else None
+        except Exception:
+            return None
+
+    async def api_fallback(self, request: web.Request):
+        """未注册的 /api/* → P1 HTTP 桥转发（用户实锤 2026-12-11：media5060 按钮 501）。
+        Referer 定位 repo → 在线实例经桥把请求交给实例进程内的 FastAPI app 执行
+        （插件后端路由/资产端点/管理端点全活）；离线或缺 Referer → 501 文案保留。
+        hub 自身已精确注册的端点（/api/plugins、/api/history 等）不会落到这里。"""
+        repo = self._referer_repo(request)
+        h = self.instances.get(repo) if repo else None
+        if h is None or not h.online:
+            return web.json_response(
+                {"error": "hub 形态不支持该端点（实例未运行/非实例页来源）——发消息唤醒实例后重试，"
+                          "或直连实例模式使用",
+                 "hub": True}, status=501)
+        body = await request.read()
+        self._http_seq += 1
+        rid = f"h{self._http_seq}"
+        frame = {"type": "http", "rid": rid, "method": request.method,
+                 "path": str(request.rel_url),          # 含 query string
+                 "headers": {"content-type": request.headers.get("Content-Type", "")},
+                 "body_b64": base64.b64encode(body).decode() if body else ""}
+        fut = asyncio.get_running_loop().create_future()
+        self._pending_http[rid] = fut
+        try:
+            await self.bridge_send(h, frame)
+            resp = await asyncio.wait_for(fut, timeout=90)   # 插件路由/资产读取都属慢操作余量
+        except asyncio.TimeoutError:
+            self._pending_http.pop(rid, None)
+            return web.json_response({"error": "实例 90s 未响应该端点（桥转发超时）", "hub": True},
+                                     status=504)
+        except Exception as e:
+            self._pending_http.pop(rid, None)
+            return web.json_response({"error": f"桥转发失败：{type(e).__name__}: {e}", "hub": True},
+                                     status=502)
+        if resp.get("err"):
+            return web.json_response({"error": f"实例执行异常：{resp['err']}", "hub": True},
+                                     status=502)
+        raw = base64.b64decode(resp.get("body_b64") or "")
+        return web.Response(body=raw, status=int(resp.get("status") or 200),
+                            content_type=str(resp.get("content_type") or "text/plain"))
 
     async def api_hub_plugins(self, request: web.Request):
         import plugins as _plugins
@@ -1175,7 +1233,8 @@ def run_cli(argv: list) -> int:
     print(f"🏠 实例 Hub 启动：http://{args.host}:{args.port}/（管理页）  repos 根：{hub.root}")
     print(f"   state：{hub._state_path}   （Ctrl+C 退出；已拉起的实例进程不会自动杀）")
     app = create_app(hub)
-    web.run_app(app, host=args.host, port=args.port, print=None)
+    web.run_app(app, host=args.host, port=args.port, print=None,
+                client_max_size=512 * 1024 * 1024)   # aiohttp 默认 1MB——桥转发/大文件回传会 413
     return 0
 
 

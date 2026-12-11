@@ -1147,6 +1147,40 @@ def hub_main(hub_url: str):
                                     "type": "system",
                                     "text": f"⚠️ 消息处理异常（{type(e).__name__}: {str(e)[:120]}）"}})
 
+                        async def dispatch_http(d):
+                            # P1 HTTP 桥转发（用户实锤 2026-12-11：media5060 按钮 501）：
+                            # hub 把未注册的 /api/* 原样转来，本进程 in-process 执行 FastAPI app
+                            # （插件后端路由全注册在 server.app 上）→ 响应回传 hub → 页面。
+                            # TestClient 同步接口 → to_thread，不卡桥 loop；不进 lifespan
+                            # （server.app 无 startup 钩子，路由直接读模块全局注入态）。
+                            import base64
+                            try:
+                                body = base64.b64decode(d.get("body_b64") or "")
+                            except Exception:
+                                body = b""
+                            headers = {}
+                            ct = (d.get("headers") or {}).get("content-type")
+                            if ct:
+                                headers["content-type"] = ct
+
+                            def _do():
+                                from starlette.testclient import TestClient
+                                tc = TestClient(_srv.app)
+                                return tc.request(str(d.get("method") or "GET"),
+                                                  str(d.get("path") or "/"),
+                                                  content=body, headers=headers)
+
+                            try:
+                                r = await _asio.to_thread(_do)
+                                await ws_send_safe({
+                                    "type": "http_resp", "rid": d.get("rid"),
+                                    "status": int(r.status_code),
+                                    "content_type": r.headers.get("content-type", "text/plain"),
+                                    "body_b64": base64.b64encode(r.content).decode()})
+                            except Exception as e:
+                                await ws_send_safe({"type": "http_resp", "rid": d.get("rid"),
+                                                    "err": f"{type(e).__name__}: {e}"})
+
                         async def writer():
                             # 出站事件泵：sink 队列 → hub（断连/停机即退）
                             while not stop_evt.is_set():
@@ -1178,6 +1212,8 @@ def hub_main(hub_url: str):
                                 elif t == "rpc":
                                     await dispatch_rpc(d.get("rid", ""), d.get("raw", ""),
                                                        d.get("page_id") or 0)
+                                elif t == "http":
+                                    await dispatch_http(d)
                                 elif t == "shutdown":
                                     print("[hub-mode] ⏹ 收到 hub shutdown——优雅退出")
                                     stop_evt.set()

@@ -560,3 +560,26 @@ hub 桥里的实例是**子进程 headless、没有端口**。独立实例 `remo
 
 全局 `~/.agt/settings.json` 里 `tool_timeout: 320`——新拉起的实例工具超时一出生就是 320s；`set_tool_timeout` 代码注释声称「不写全局」，来源未查（疑似设置页保存把实例级值序列化回全局）。
 
+## 后记十七：预览串台根治——默认按最近活跃选会话 + PV_SEQ 竞态守卫 + turns 基线恢复（2026-12-12，用户实锤「会话渲染串台」，commit d4b34f8）
+
+### 根因：hub 预览按「最近创建」选会话，与全站「最近活跃」口径分裂（用户实锤「会话渲染串台」）
+
+用户截图：卡片显示「最近活跃 2 分钟前」，右侧预览标题/内容却是 11-18 建的旧探针会话（comfy 的 `f`「新进程idle首条JSON链路验证」），而实例真正在跑的是 `c`（comfy-aigc，2074 轮）。**标题与内容并未串**——选中的会话本身就错了：前端按 `created_at` 倒序取「最近会话」，取到最近*创建*的会话；而卡片活跃时间、实例 `--resume`、`_render_history_sync(session_ref="")` 全部按 `events.jsonl` mtime（最近*修改*）。「最近创建」与「最近活跃」两套口径不一致 → 串台观感。
+
+> 排查时曾疑渲染串内容：后端并发渲染 12 路（6 个未缓存会话，总 5.5s vs 顺序 50.8s）逐路签名比对全对——渲染链路不串，纯选错会话。
+
+**修复三件（src/instance_hub.py + src/static/hub.html）**：
+- `_list_sessions_sync` 增 `last_active` 字段（events.jsonl mtime；含 `/` 的复合 id 不解析退回 created_at）——不动 `session.list_sessions` 的排序与字段，主实例 `/api/sessions` 零影响
+- hub 页右侧预览默认改走 `/api/history?repo=X`（后端按 mtime 选会话，与实例恢复同口径），标题带会话名：`repo / c · comfy-aigc`；「切换会话」弹层同按 last_active 倒序 + 显示活跃时间
+- **请求序号守卫 `PV_SEQ`**：快速切换卡片时先发后到的响应一律丢弃——重仓库冷渲染实测 23~49s（Agt 23s / comfy c 49s / GF 44s），晚到的旧响应此前会覆盖新视图（真·串台隐患）
+
+**配套两件**：
+- 新回答自动刷新：选中实例完成新一轮且预览处于「跟随最近活跃」态时自动重载；用户在弹层指定了旧会话则不切走。轮数快照 `turnsAtReq` 在发请求时取（渲染期间新轮完成由 refresh 再刷一次），`PV_TURNS` 用快照而非渲染完成时的现值
+- 补漏：后记十三的 `+N` 徽标 turns 基线**只写了 state.json 没读回**（hub 重启归零）——`InstanceHandle` 构造处补 `turns=int(st.get("turns") or 0)` 恢复（重启后 comfy 2074 / GF 1310 离线也有数）
+
+**验证**：playwright 选 comfy → `c · comfy-aigc` 共 2074 轮、最新回答可见、无 diag-test-0351；竞态复现（先点慢的 comfy 紧接点 Agt）42s 后仍显示 Agt 视图；pytest 18/18；`node --check` 过。
+
+**已知特性（非 bug）**：hub 预览走与实例相同的 `Session.load` 渲染链路，重仓库**冷读**十几秒到一分钟（首点「离线渲染中…」），之后按 events mtime 缓存（命中 0~3s）。提速（预览只读末尾 N 轮免全量 load）是另一件事。
+
+**测试**：test/test_instance_hub.py 增断言——`_list_sessions_sync` 返回条目带 `last_active` ≈ events.jsonl mtime。
+

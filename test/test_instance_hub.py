@@ -628,3 +628,47 @@ def test_hub_page_ping_pong(env):
         finally:
             await ws.close()
     srv.submit(scenario(), timeout=30)
+
+def test_hub_static_pages(env, monkeypatch):
+    """实例页根路径别名 + 路径补丁（用户实锤 2026-12-11：hub 代服务形态下 dock 按钮
+    window.open('/settings') → localhost:9100/settings → 404）。修复三层：
+    ① instance_asset 别名映射（/settings|editor|stats|market|memory|wiki|agents|
+      wfdebug|wf/monitor → 同 server.py 根路由；agents/<id> → index.html）
+    ② _serve_html_transform 注入 window.open 补丁（根绝对路径自动加 /<repo> 前缀）
+      + href="/" 改写为 /<repo>/
+    ③ index.html 的 ^/agents/ 正则兼容 hub 前缀"""
+    import urllib.request
+    import urllib.error
+    hub, srv = env["hub"], env["srv"]
+    base = f"http://127.0.0.1:{srv.port}"
+    repo = env["key1"]
+
+    def get(path):
+        req = urllib.request.Request(base + path, headers={"Referer": f"{base}/{repo}/"})
+        return urllib.request.urlopen(req, timeout=10)
+
+    # ① 别名页 200 + 注入 __AGT_HUB__/__AGT_ROOT__ + window.open 补丁 + href 改写
+    with get(f"/{repo}/settings") as r:
+        assert r.status == 200 and "text/html" in r.headers.get("Content-Type", "")
+        body = r.read().decode("utf-8")
+    assert "__AGT_HUB__" in body, "__AGT_HUB__ 未注入"
+    assert "__AGT_ROOT__" in body, "__AGT_ROOT__ 未注入"
+    assert "window.open=function" in body, "window.open 补丁未注入"
+    assert "u=R+u" in body, "补丁缺前缀改写逻辑"
+
+    # ② agents/<id> → index.html（connectWS 特征）；wf/monitor → wf_monitor.html
+    with get(f"/{repo}/agents/worker") as r:
+        assert "connectWS" in r.read().decode("utf-8")
+    with get(f"/{repo}/wf/monitor") as r:
+        assert "工作流运行观测" in r.read().decode("utf-8")
+
+    # ③ 未知别名且无同名 .html → 404
+    try:
+        get(f"/{repo}/definitely-not-a-page")
+        raise AssertionError("未知别名未 404")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+
+    # ④ index.html 的 agents 正则兼容 hub 前缀（/(?:^|/)agents/([^/]+)/?$）
+    t = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8")
+    assert "(?:^|\\/)agents" in t, "index.html 正则未兼容 hub 前缀"

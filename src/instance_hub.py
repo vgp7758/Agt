@@ -74,7 +74,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 
 from aiohttp import web, WSMsgType
 
@@ -91,6 +91,23 @@ _START_TIMEOUT = 600        # 等 hello 注册总超时（用户实锤 2026-12-1
                             # 不是卡死，给足 600s；进程死亡由轮询 <1s 提前检出，不会白等）
 _STOP_GRACE = 3             # shutdown 后等优雅退出的秒数
 STATIC_DIR = _SRC_DIR / "static"
+
+# 实例页根路径别名（/<repo>/<别名> → src/static/<页面>）——与 server.py 根路由一一对应
+#（用户实锤 2026-12-11：hub 代服务形态下 dock 按钮 window.open('/settings') 404）。
+# agents/<id> 单独处理（→ index.html，server.py /agents/{agent_id} 同语义）。
+_PAGE_ALIASES = {
+    "index": "index.html",
+    "editor": "workflow_editor.html",
+    "wfdebug": "workflow_debug.html",
+    "wf/monitor": "wf_monitor.html",
+    "settings": "settings.html",
+    "rag": "settings.html",
+    "memory": "memory.html",
+    "stats": "stats.html",
+    "market": "market.html",
+    "wiki": "wiki.html",
+    "agents": "agents.html",
+}
 
 
 # ============================== 路径解析（轻量，不依赖 session 重模块） ==============================
@@ -1088,15 +1105,25 @@ class InstanceHub:
         return _serve_static_file("hub.html", request)
 
     async def instance_asset(self, request: web.Request):
-        """/<repo>/... —— hub 代服务 src/static（index.html 注入 hub 形态标记）。"""
+        """/<repo>/... —— hub 代服务 src/static（index.html 注入 hub 形态标记）。
+        页面别名映射（用户实锤 2026-12-11：实例页 dock 按钮 window.open('/settings')
+        在 hub 域名下 404）：/<repo>/settings|editor|stats|market|memory|wiki|agents|
+        wfdebug|wf/monitor|rag → 与 server.py 根路由同款页面；agents/<id> → index.html
+        （server.py /agents/{agent_id} 同语义：index.html 读 URL 落交互目标）。"""
         repo = request.match_info["repo"]
-        sub = request.match_info.get("path", "")
+        sub = (request.match_info.get("path") or "").strip("/")
         if repo not in self.repos:
             self.scan()
         if repo not in self.repos:
             return web.json_response({"error": f"未知 repo：{repo}"}, status=404)
-        if not sub or sub.endswith("/"):
-            sub = (sub + "index.html").lstrip("/")
+        if not sub:
+            sub = "index.html"
+        elif sub.startswith("agents/"):
+            sub = "index.html"
+        elif sub in _PAGE_ALIASES:
+            sub = _PAGE_ALIASES[sub]
+        elif "." not in sub.rsplit("/", 1)[-1] and (STATIC_DIR / (sub + ".html")).is_file():
+            sub = sub + ".html"   # 无后缀的其它路径：尝试同名 .html
         return _serve_static_file(sub, request, repo=repo)
 
     async def icon_route(self, request: web.Request):
@@ -1133,7 +1160,11 @@ _HTML_CACHE: dict = {}
 
 
 def _serve_html_transform(filename: str, repo: str | None) -> str | None:
-    """静态 HTML 读取 + mtime 缓存；repo 非空（hub 代服务形态）→ 注入 __AGT_HUB__ 标记。"""
+    """静态 HTML 读取 + mtime 缓存；repo 非空（hub 代服务形态）→ 注入 __AGT_HUB__ 标记
+    + 路径补丁（用户实锤 2026-12-11：实例页 dock 按钮打开 /settings 等 404——根绝对
+    路径在 hub 域名下没有对应路由。monkey-patch window.open：根绝对路径且非 hub 自有
+    前缀（api/plugins-assets/i18n/icons/static）→ 自动加 /<repo> 前缀；href="/" 回主页
+    链接同改。子页面（settings 等）fetch('/api/...') 不经 open，靠 Referer 桥转发，零改动。"""
     try:
         mtime = (STATIC_DIR / filename).stat().st_mtime_ns
     except OSError:
@@ -1149,9 +1180,18 @@ def _serve_html_transform(filename: str, repo: str | None) -> str | None:
             return None
         _HTML_CACHE[key] = {"mtime": mtime, "text": text}
     if repo:
-        marker = ('<script>window.__AGT_HUB__='
-                  + json.dumps({"repo": repo, "via": "instance_hub"}, ensure_ascii=False)
-                  + ';</script>')
+        _R = "/" + quote(repo, safe="")
+        marker = (
+            '<script>window.__AGT_HUB__='
+            + json.dumps({"repo": repo, "via": "instance_hub"}, ensure_ascii=False)
+            + ';window.__AGT_ROOT__=' + json.dumps(_R) + ';'
+            '(function(){var R=window.__AGT_ROOT__,_o=window.open;'
+            'window.open=function(u,n,f){'
+            'if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(R+"/")!==0){'
+            'var s=u.slice(1).split(/[\/?#]/)[0];'
+            'if(!/^(api|plugins-assets|i18n|icons|static|manifest\\.json)$/.test(s))u=R+u;}'
+            'return _o.call(window,u,n,f);};})();'
+            '</script>')
         # 注入位置必须在 </head> 前（主脚本解析期就调 connectWS 读 __AGT_HUB__——
         # 注入到 </body> 前会晚于主脚本执行，探测永远拿不到标记）。
         # 判重不能用「文本里是否出现 __AGT_HUB__」——index.html 探测代码本身引用它；
@@ -1160,6 +1200,8 @@ def _serve_html_transform(filename: str, repo: str | None) -> str | None:
             text = text.replace("</head>", marker + "\n</head>", 1)
         elif "</body>" in text:
             text = text.replace("</body>", marker + "\n</body>", 1)
+        # 回主页链接（settings/market 等子页 href="/"）→ 该 repo 的实例页
+        text = text.replace('href="/"', f'href="{_R}/"')
     return text
 
 

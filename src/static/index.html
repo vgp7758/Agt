@@ -615,7 +615,7 @@ function connectWS(){
   // URL 路由 /agents/<agent_id>：优先级高于 sessionStorage——分享/收藏的专属页链接直接落位
   // （页面内切换时代码在 agentSel change 里同步写 URL，刷新后本行把它转回交互目标）
   try{
-    const _m = location.pathname.match(/^\/agents\/([^/]+)\/?$/);
+    const _m = location.pathname.match(/(?:^|\/)agents\/([^/]+)\/?$/);
     if(_m){
       const _aid = decodeURIComponent(_m[1]);
       if(_aid && _aid !== '_main_') sessionStorage.setItem('agt_target', _aid);

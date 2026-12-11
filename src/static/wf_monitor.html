@@ -39,7 +39,7 @@ a{color:#0969da;text-decoration:none} a:hover{text-decoration:underline}
     <span id="rStatus" class="badge"></span>
     <span id="rTime" class="meta"></span>
     <span id="rDur" class="meta"></span>
-    <a href="/wf/monitor" style="margin-left:auto">← 运行列表</a>
+    <a href="monitor" style="margin-left:auto">← 运行列表</a>
     <button id="btnDebug" style="display:none;margin-left:8px;padding:2px 8px;font-size:12px;border:1px solid #d8dee4;border-radius:6px;background:#fff;cursor:pointer" title="把此次执行的画布+上下文载入调试页查看">🔬 在调试页查看</button>
   </div>
 </div>
@@ -224,7 +224,7 @@ function renderRun(r){
           (r2.nodes||[]).forEach(n => lite[n.id] = {output: n.preview || ""});
           sessionStorage.setItem("_wf_debug_outputs", JSON.stringify(lite));
         }
-        location.href = "/wfdebug?from=monitor&run=" + encodeURIComponent(runId);
+        location.href = "../wfdebug?from=monitor&run=" + encodeURIComponent(runId);
       } finally {
         btn.disabled = false; btn.textContent = "🔬 在调试页查看";
       }
@@ -240,7 +240,7 @@ function renderList(runs){
   for(const r of runs){
     const tr = tb.insertRow(-1);
     tr.className = "clickable";
-    tr.onclick = () => location.href = "/wf/monitor?run=" + encodeURIComponent(r.run_id);
+    tr.onclick = () => location.href = "monitor?run=" + encodeURIComponent(r.run_id);
     const st = r.status==="running" ? '<span class="badge st-running">执行中</span>'
              : r.status==="done" ? '<span class="badge st-done">完成</span>'
              : '<span class="badge st-failed">失败</span>';

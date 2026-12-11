@@ -588,6 +588,25 @@ remote_call_tool(remote_instance_id, name, arguments=None) -> str
 
 普通工具 schema 不再注入路由参数（[路由参数退役](#统一走-remote_call_tool普通工具路由参数退役2026-10-11用户裁定commit-212f33a)，2026-10-11，commit `212f33a`）后，本工具从「远端独有工具/MCP 的缺口补齐」升级为**所有远端调用的统一通道**——普通文件/命令/服务工具在远端执行也显式走它，docstring 同步升级为【远端调用统一通道】。`_REMOTE_ADMIN` 豁免（防套娃）与 arguments 容错层不变。
 
+## hub 桥实例接入：remote_connect 识别 hub URL + 休眠即注册（2026-12-12，commit 3626b7a）
+
+此前 `remote_connect` 只能连「有端口的独立实例」；hub 桥里的子进程实例无端口，探测 `POST <url>/api/status` 404 → 永远连不上。修复分两侧：
+
+### hub 侧：实例可寻址 API 面
+
+`/<repo>/api/*` 桥转发 + `/<repo>/ws` 远端消息通道 + 休眠语义（探测不唤醒、显式请求唤醒）——详见 [实例 Hub · 后记十六](instance-hub.md)。
+
+### remote_tools 侧（src/remote_tools.py）
+
+- **hub URL 自动识别**：目标是 hub 域名下的 `/<repo>/` 形态时，不再因探测失败拒连——休眠实例也**立即注册为 `sleeping`**（不必等冷启），文案说明「首条消息/工具调用自动唤醒」（唤醒由 hub 侧 `_wake_instance` 完成）
+- **自动 id 改 `hub-<repo>`**：同一 hub 下多个实例共享端口，老的按端口命名 `agt-9100` 会撞名
+- **老形态零影响**：直连端口的独立实例（`agt-8000` 等）行为不变
+- 注意：未重启的旧实例进程跑旧 `remote_tools`——连在线 hub 实例可以，但拿不到休眠即注册 + `hub-<repo>` id
+
+### 验证
+
+真实 e2e（GameFramework 实例，休眠 → 注册 → 冷启 122.9s 唤醒 → remote_call_tool 成功）+ 单测 22/22。
+
 ## 本机执行提示列举组网实例：`_format_local_hint`（src/mesh/transport.py，2026-10-16，commit a31f9c2）
 
 **改动（commit a31f9c2「mesh: surface grouped instances in local-exec hint」，涉及 `src/mesh/transport.py` + `tests/test_transport.py`）**：工具在本机执行时的提示从固定文案升级为**列举已组网实例**——`_format_local_hint()`（transport.py:198-210）新增 `instances` 参数，渲染点 transport.py:214：

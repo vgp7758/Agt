@@ -520,3 +520,43 @@ hub 侧配套（commit 103f025）：页面 WS 收到 `{"action":"ping"}` 由 **h
 - `stTxt` 未定义引用靠人读代码抓到——`node --check` 只查语法不查引用（老坑复发，二次确认）
 - hub 当日已重启加载新代码；前端刷新即生效
 
+## 后记十六：实例可寻址 API 面——hub 桥里的实例可被 remote_connect（2026-12-12，用户实锤「连不上」，commit 3626b7a）
+
+### 根因
+
+hub 桥里的实例是**子进程 headless、没有端口**。独立实例 `remote_connect("http://127.0.0.1:9100/<repo>/")` 后去探 `POST <url>/api/status`，在 hub 域名下落到静态页面路由 → 404 → 判定「探测无响应」，永远连不上。
+
+### 修复：hub 侧新增两条「实例可寻址 API 面」路由（src/instance_hub.py）
+
+| 路由 | 行为 |
+|---|---|
+| `ANY /<repo>/api/<rest>` | 路径里的 repo 定位实例，请求经 `_bridge_http` 原样交给实例进程内的 FastAPI app（tool/exec、callback、status…全部可用）。须先于 `/{repo}/{path}` 通配注册 |
+| `GET /<repo>/ws` | 远端别名消息通道（remote_message / remote_ask），与浏览器页面 `/ws/page/` 同一端点语义（事件原样转发）但握手精简——不发模型清单/会话列表（remote_message 每条消息新建短连接，冷读历史会拖慢投递） |
+
+`PageClient` 新增 `remote: bool` 字段区分两类连接；`remote = not request.path.startswith("/ws/page/")`。
+
+### 休眠语义（守住「消息激活」原则）
+
+- **状态探测**（`/<repo>/api/status`，看板每几秒轮询）→ hub 直接合成 `ready=false, sleeping` 应答，**不唤醒**
+- **显式请求**（发消息 / 调工具 / ask——即非离线子集 action：`list_sessions` / `current_history` / `expand_history` / `ping` 之外的）→ `_wake_instance(repo)` 唤醒后转发
+- `_WAKE_WAIT = 150`：唤醒等待上限（轻仓库 ~25s、重仓库冷启可达 2-5min）；**超时不打断拉起**——后台继续装配，之后请求即命中在线
+- manual（独立启动）实例经 hub API 面访问 → 409 提示直连它自己的端口
+
+### 对端配套（remote_connect / remote_tools）
+
+见 [多实例组网 · hub 桥实例接入](multi-instance.md)：hub URL 自动识别 → 休眠实例立即注册为 `sleeping`；自动 id 改 `hub-<repo>`。
+
+### 真实 e2e（2026-12-12，GameFramework 实例）
+
+| 步骤 | 结果 |
+|---|---|
+| `remote_connect("http://127.0.0.1:9100/E--Project-GameFramework-Project/")` | ✅ 0.0s 注册为 `hub-Project-GameFramework-Project`（休眠） |
+| 休眠实例上调 `remote_call_tool(get_tool_timeout)` | ✅ hub 自动唤醒（冷启 122.9s）→ 转发 → 返回结果 |
+| 再探测 / 在线再调 | ✅ online · hub · 244 工具 |
+
+单测 22/22（hub 五场景 + remote_tools 三组）。老 hub 实例进程需重启才吃新路由。
+
+### 顺带发现（未处置）
+
+全局 `~/.agt/settings.json` 里 `tool_timeout: 320`——新拉起的实例工具超时一出生就是 320s；`set_tool_timeout` 代码注释声称「不写全局」，来源未查（疑似设置页保存把实例级值序列化回全局）。
+

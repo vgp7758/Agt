@@ -345,12 +345,24 @@ class InstanceHub:
                                 [str(x.get("name", "")) for x in (pdata.get("projects") or []) if isinstance(x, dict)]
                     except Exception:
                         pass
-                # state.json 里手工登记的 manual 实例（只登记不重复拉起）
+                # state.json 恢复历史句柄（用户实锤 2026-12-11：hub 重启后子进程实例
+                # offline 卡「启动 — · 最近活跃 —」——scan 只恢复 manual，subprocess 的
+                # pid/last_active/started_at 全丢）。两种 mode 都恢复；subprocess 恢复后
+                # 探活：pid 已死 → 只留时间戳（managed=False 显示 offline 历史），
+                # pid 活着但桥未连 → 保留句柄等注册（online 判定仍走 ws）。
                 st = state.get(d.name) or {}
-                if st.get("mode") == "manual":
-                    h = InstanceHandle(repo=d.name, workspace=info.workspace, mode="manual",
+                if st.get("mode"):
+                    h = InstanceHandle(repo=d.name, workspace=info.workspace,
+                                       mode=st.get("mode"),
                                        pid=st.get("pid"), port=st.get("port"),
-                                       last_active=st.get("last_active") or 0.0)
+                                       last_active=st.get("last_active") or 0.0,
+                                       started_at=st.get("started_at") or 0.0)
+                    if st.get("mode") == "subprocess":
+                        if h.pid and self._pid_alive(h.pid):
+                            # 进程可能还活着（hub 重启但子进程是独立进程树）——挂旧 pid
+                            pass
+                        else:
+                            h.pid = None   # 已死：清 pid 防 status 误判 alive，时间戳保留
                     self.instances[d.name] = h
                 self.repos[d.name] = info
         self._save_state()

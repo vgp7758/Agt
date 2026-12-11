@@ -316,8 +316,27 @@ def _expand_history_sync(workspace: Path, session_ref: str, cur: int) -> dict:
 
 
 def _list_sessions_sync(workspace: Path) -> list:
-    from session import list_sessions
-    return list_sessions(workspace=workspace)
+    """会话清单 + last_active（events.jsonl mtime）——hub 专用增量字段（不动 session.list_sessions
+    的排序与字段，主实例 /api/sessions 零影响）。用户实锤 2026-12-12「会话渲染串台」：前端按
+    created_at 倒序取「最近会话」→ 选中的是最近【创建】的旧探针会话（f，11-18），而卡片显示的
+    「最近活跃」/实例正在跑的是最近【修改】的会话（c）——标题与内容对不上。hub 页一律按
+    last_active 倒序（与 _render_history_sync(session_ref="") 的「最近活跃」、实例 --resume 同口径）。
+    含 "/" 的复合 id（旧嵌套分支 / 两级语义落档）不解析，退回 created_at。"""
+    from session import list_sessions, _repo_sessions_dir
+    out = list_sessions(workspace=workspace)
+    try:
+        sdir = _repo_sessions_dir(workspace)
+        for it in out:
+            sid = str(it.get("id") or "")
+            if not sid or "/" in sid:
+                continue
+            try:
+                it["last_active"] = (sdir / sid / "events.jsonl").stat().st_mtime
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return out
 
 
 def _models_view_sync() -> list:
@@ -404,7 +423,8 @@ class InstanceHub:
                                        mode=st.get("mode"),
                                        pid=st.get("pid"), port=st.get("port"),
                                        last_active=st.get("last_active") or 0.0,
-                                       started_at=st.get("started_at") or 0.0)
+                                       started_at=st.get("started_at") or 0.0,
+                                       turns=int(st.get("turns") or 0))   # +N 徽标基线跨 hub 重启不丢
                     if st.get("mode") == "subprocess":
                         if h.pid and self._pid_alive(h.pid):
                             # 进程可能还活着（hub 重启但子进程是独立进程树）——挂旧 pid
@@ -1573,7 +1593,7 @@ def _serve_html_transform(filename: str, repo: str | None) -> str | None:
             '(function(){var R=window.__AGT_ROOT__,_o=window.open;'
             'window.open=function(u,n,f){'
             'if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(R+"/")!==0){'
-            'var s=u.slice(1).split(/[\/?#]/)[0];'
+            'var s=u.slice(1).split(/[\\/?#]/)[0];'
             'if(!/^(api|plugins-assets|i18n|icons|static|manifest\\.json)$/.test(s))u=R+u;}'
             'return _o.call(window,u,n,f);};})();'
             '</script>')

@@ -128,6 +128,12 @@ async function refresh(){
     if(SEL && !inst(SEL)) SEL = '';
     if(!SEL && INST.length) selectRepo(INST[0].repo, {silent:true});
     renderSide(); syncTarget();
+    // 选中实例有新回答且预览跟随「最近活跃」→ 自动刷新预览（卡片 +N 语义：新回答可直接看到）。
+    // 只在轮数变化时触发（每完成一轮至多一次重渲染，3s 轮询本身不打扰）
+    if(SEL && !CUR_SID && PV_TURNS != null){
+      const it = inst(SEL);
+      if(it && (it.turns||0) !== PV_TURNS) loadHistory(SEL, '');
+    }
   }catch(e){ $('#hubSub').textContent = '⚠️ /api/instances 拉取失败：'+e; }
 }
 
@@ -197,22 +203,20 @@ function selectRepo(repo, opts={}){
 }
 
 /* ---------- 右侧主区：历史预览（选中 repo 的最近会话） ---------- */
-async function loadPreview(repo){
-  $('#pvTitle').textContent = `历史预览 · ${repo}`;
-  syncHeadState(repo);
-  $('#pvBody').innerHTML = '<div class="loading">拉取会话列表…</div>';
-  try{
-    const r = await fetch('/api/sessions?repo='+encodeURIComponent(repo)); const d = await r.json();
-    const names = d.names||[];
-    if(!names.length){
-      $('#pvBody').innerHTML = '<div class="loading">（暂无会话）——在底部发送第一条消息即在该 workspace 拉起 agent 会话。</div>';
-      $('#pvMeta').textContent = '';
-      return;
-    }
-    names.sort((a,b)=>(b.created_at||0)-(a.created_at||0));   // 最近会话优先
-    loadHistory(repo, names[0].id);
-  }catch(e){ $('#pvBody').innerHTML = '<div class="loading">❌ '+e+'</div>'; }
+// 串台根治（用户实锤 2026-12-12）：
+//  ① 「最近会话」口径 = 最近【活跃】（events.jsonl mtime，后端 /api/history 不带 session 时按此选）
+//     ——此前前端按 created_at 倒序取到的是最近【创建】的旧探针会话，与卡片的「最近活跃」/实例
+//     正在跑的会话对不上；
+//  ② 请求序号守卫：快速切换卡片/会话时，先发后到的响应一律丢弃（重仓库冷渲染可达 50s）。
+let PV_SEQ = 0;        // 预览请求序号
+let CUR_SID = '';      // '' = 跟随最近活跃会话（选中实例有新回答时自动刷新）；非空 = 用户在弹层指定的会话
+let PV_TURNS = null;   // 渲染时该实例的 turns（refresh 据此判断有无新回答）
+
+function pickRecent(names){    // 最近活跃优先，无 last_active（复合 id/旧扁平）退回 created_at
+  return (names||[]).slice().sort((a,b)=>((b.last_active||b.created_at||0)-(a.last_active||a.created_at||0)));
 }
+
+function loadPreview(repo){ return loadHistory(repo, ''); }
 
 function syncHeadState(repo){
   const it = inst(repo);
@@ -222,12 +226,20 @@ function syncHeadState(repo){
 }
 
 async function loadHistory(repo, sid){
-  $('#pvTitle').textContent = `历史预览 · ${repo} / ${sid}`;
-  $('#pvBody').innerHTML = '<div class="loading">离线渲染中…（冷读大会话可能需十几秒）</div>';
+  const seq = ++PV_SEQ;
+  CUR_SID = sid || '';
+  const turnsAtReq = (inst(repo)||{}).turns ?? null;   // 发请求时的轮数快照（渲染期间若有新轮完成，refresh 会再刷一次）
+  $('#pvTitle').textContent = `历史预览 · ${repo}${sid ? ' / '+sid : ''}`;
+  syncHeadState(repo);
+  $('#pvBody').innerHTML = '<div class="loading">离线渲染中…（冷读大会话可能需十几秒到一分钟）</div>';
   try{
     const url = '/api/history?repo='+encodeURIComponent(repo)+(sid?'&session='+encodeURIComponent(sid):'');
     const r = await fetch(url); const d = await r.json();
+    if(seq !== PV_SEQ) return;                     // 过期响应：用户已切到别的卡片/会话
     if(d.error){ $('#pvBody').innerHTML = '<div class="loading">❌ '+esc(d.error)+'</div>'; return; }
+    const nm = (d.name && d.name !== d.sid) ? ' · '+d.name : '';
+    $('#pvTitle').textContent = `历史预览 · ${repo} / ${d.sid||sid||'?'}${nm}`;
+    PV_TURNS = turnsAtReq;
     const turns = d.turns||[];
     if(!turns.length){ $('#pvBody').innerHTML = '<div class="loading">（无轮次）</div>'; return; }
     $('#pvBody').innerHTML = `<div class="kv">共 ${d.total_turns} 轮，本次渲染 ${turns.length} 轮（起点 ${d.expand_from}）</div>` +
@@ -238,7 +250,8 @@ async function loadHistory(repo, sid){
         ${(t.steps||[]).length?`<div class="steps">🔧 ${t.steps.length} 步（hub 预览不展开工具细节）</div>`:''}
         <div class="a">🤖 ${esc((t.answer||'').slice(0,2000))}${(t.answer||'').length>2000?' …':''}</div>
       </div>`).join('');
-  }catch(e){ $('#pvBody').innerHTML = '<div class="loading">❌ '+e+'</div>'; }
+    $('#pvBody').scrollTop = 0;
+  }catch(e){ if(seq === PV_SEQ) $('#pvBody').innerHTML = '<div class="loading">❌ '+e+'</div>'; }
 }
 
 /* ---------- 会话选择弹层（切换会话） ---------- */
@@ -252,13 +265,12 @@ async function openSessions(repo){
   $('#overlay').classList.add('show');
   try{
     const r = await fetch('/api/sessions?repo='+encodeURIComponent(repo)); const d = await r.json();
-    const names = d.names||[];
+    const names = pickRecent(d.names||[]);       // 最近活跃优先（与默认预览/实例恢复同口径）
     if(!names.length){ $('#mBody').innerHTML = '<div class="loading">暂无会话。</div>'; return; }
-    names.sort((a,b)=>(b.created_at||0)-(a.created_at||0));
     $('#mBody').innerHTML = names.map(s=>`
       <div class="sess" data-sid="${escAttr(s.id)}">
         <span class="nm">${esc(s.name)}${s.branch?' 🔀':''}</span>
-        <span class="meta">${s.turns} 轮 · ${fmtTs(s.created_at)}</span>
+        <span class="meta">${s.turns} 轮 · 最近活跃 ${s.last_active?fmtAgo(s.last_active):'—'} · 创建 ${fmtTs(s.created_at)}</span>
         <button>预览历史</button>
       </div>`).join('');
     $('#mBody').querySelectorAll('.sess').forEach(el=>{
@@ -335,7 +347,8 @@ async function createWsManual(p){
 }
 $('#newWsBtn').addEventListener('click', createWs);
 
-refresh(); setInterval(refresh, 3000);
+refresh().then(()=>{ if(SEL) selectRepo(SEL, {silent:true}); });   // 回填上次选中并加载预览
+setInterval(refresh, 3000);
 </script>
 </body>
 </html>

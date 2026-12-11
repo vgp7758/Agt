@@ -356,6 +356,12 @@ def test_offline_history(env, tmp_path, monkeypatch):
     out4 = ih._render_history_sync(ws1, key1, "")
     assert out4["turns"] == out["turns"]
     assert len(ih._HIST_CACHE) >= 1
+    # 会话清单带 last_active（用户实锤 2026-12-12「串台」：hub 页按最近活跃选会话，
+    # 不再按 created_at 取到最近创建的旧探针会话）——取值 = events.jsonl mtime
+    lst = ih._list_sessions_sync(ws1)
+    ent = [x for x in lst if x["id"] == "20261211_120000"]
+    assert ent and ent[0]["last_active"], lst
+    assert abs(ent[0]["last_active"] - (sdir / "events.jsonl").stat().st_mtime) < 1
 
 
 # ---------------- ④ 消息激活转发闭环 + ⑤ 桥 WS 断连清理 ----------------

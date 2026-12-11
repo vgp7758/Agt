@@ -1182,7 +1182,9 @@ def _serve_static_file(rel: str, request: web.Request, repo: str | None = None):
 # ============================== 装配 & CLI ==============================
 
 def create_app(hub: InstanceHub) -> web.Application:
-    app = web.Application()
+    # client_max_size 是 Application 参数（aiohttp 默认 1MB——桥转发/大文件回传会 413；
+    # pro_1790055784044 同族坑。首次误传给 run_app 导致 hub 启动即崩，2026-12-11 实锤）
+    app = web.Application(client_max_size=512 * 1024 * 1024)
     app.router.add_get("/", hub.hub_page)
     app.router.add_get("/hub.html", hub.hub_page)
     app.router.add_get("/ws/instance/{repo}", hub.ws_instance)
@@ -1233,8 +1235,7 @@ def run_cli(argv: list) -> int:
     print(f"🏠 实例 Hub 启动：http://{args.host}:{args.port}/（管理页）  repos 根：{hub.root}")
     print(f"   state：{hub._state_path}   （Ctrl+C 退出；已拉起的实例进程不会自动杀）")
     app = create_app(hub)
-    web.run_app(app, host=args.host, port=args.port, print=None,
-                client_max_size=512 * 1024 * 1024)   # aiohttp 默认 1MB——桥转发/大文件回传会 413
+    web.run_app(app, host=args.host, port=args.port, print=None)
     return 0
 
 

@@ -501,6 +501,13 @@ class Turn:
                                                       # 到本字段并落 turn_end 事件——历史轮渲染 _user_content 同款拼回，
                                                       # 使上轮 user 在【轮内投影】与【归档渲染】逐字节一致（缓存断点
                                                       # ②=上轮 user 的稳定锚）。旧档无此字段→空串，行为不变。
+    content_blocks: list = field(default_factory=list)  # 本轮 user 消息的分块（2026-12-13 用户提案：后台送达的
+                                                      # 消息在轮边界一次性消费——一条 user message 的 content 数组，
+                                                      # 每条一个 <system-reminder pos="inbox" source=…> 块，不再
+                                                      # "[后台通知·src] …" 拼接成一条长文本）。≤1 块 = 空数组
+                                                      # （普通单条消息，投影走 user_message 字符串，行为不变）；
+                                                      # user_message 恒存拼接全文（命名/检索钩子/recall 用），
+                                                      # 投影 LLM 上下文走 _user_content 的 blocks 分支。
     _explore_seeds: list = field(default_factory=list)  # 外置探索旁车 seeds（spec s_7edebd56·运行时属性）：
                                                      # explore 过程不再 _seed_steps 落 events，改由投影组装时
                                                      # 内插（_explore_seeds_to_msgs，仅当前轮）——Turn 持久化
@@ -1383,6 +1390,8 @@ class Session:
         ev = {"event": "turn_end", "answer": turn.answer or "",
               "summary": turn.summary or "",
               "before_turn_hint": getattr(turn, "before_turn_hint", "") or "", **extra}
+        if getattr(turn, "content_blocks", None):
+            ev["blocks"] = list(turn.content_blocks)   # 分块 user 随 turn_end 落盘（读档重放回填）
         ar = turn.answer_reasoning or ""
         k = self._rsn_turn_key(len(self.turns) - 1)
         if self._event_path is not None and ar and self._rsn_put(
@@ -1544,7 +1553,7 @@ class Session:
                 return getattr(t, "git_head", "") or ""
         return ""
 
-    def start_turn(self, user_message: str, images: Optional[list] = None):
+    def start_turn(self, user_message: str, images: Optional[list] = None, blocks: Optional[list] = None):
         # 防御：上一轮未正常 finish/abort（run 中途异常逃出，如 LLM 502 抛穿循环）→
         # 先收尾归档，否则 _current 被下面直接覆盖，中断轮（user+steps）从内存丢失、
         # 本进程内投影（recent window/分档都从 self.turns 渲染）完全看不到。
@@ -1566,9 +1575,13 @@ class Session:
             self._emit_event(self._turn_end_event(prev, interrupt_reason=_reason))
             self._refresh_summary_cache()
             self._autosave()
-        self._current = Turn(user_message=user_message, images=images or [])
+        self._current = Turn(user_message=user_message, images=images or [],
+                             content_blocks=list(blocks or []))
         self._constr_buf = []   # 施工投影缓冲：新轮清空（turn 级 append-only）
-        self._emit_event({"event": "turn_start", "user": user_message, "images": images or []})
+        ev = {"event": "turn_start", "user": user_message, "images": images or []}
+        if blocks:
+            ev["blocks"] = list(blocks)   # 前端按块渲染通知气泡（实时与历史同形态）
+        self._emit_event(ev)
         if self._over_window_mark:   # 上轮实测 total 超 win（observe_llm_usage 置位）：本轮重规划并留痕
             _LOG.info("上轮实测 token 超窗（win=%d）：以校准比率 %.2f 字/token 重规划折叠",
                       self.max_effective_context_window, self._chars_per_token)
@@ -4831,6 +4844,18 @@ class Session:
         turn.before_turn_hint 非空即 merge 到 content 末尾——同一条 user 两种形态逐字节一致，
         缓存断点②（上轮 user）才立得住。旧档 turn 无该字段→getattr 兜底空串，行为不变。"""
         text = self._project_imgs(turn.user_message)
+        # 分块 user（2026-12-13 用户提案）：后台送达的消息在轮边界一次性消费——content 数组
+        # 每条一个 <system-reminder pos="inbox" source=…> 块。>1 块时以分块数组为基（每块一个
+        # text 元素；块内图片占位罕见，防御性展开），user_message 拼接全文不再进上下文。
+        _cbs = getattr(turn, "content_blocks", None) or []
+        if len(_cbs) > 1:
+            text = []
+            for _b in _cbs:
+                _r = self._project_imgs(_b)
+                if isinstance(_r, list):
+                    text.extend(_r)
+                else:
+                    text.append({"type": "text", "text": _r})
         if turn.images:
             vision = getattr(getattr(self, "llm", None), "vision_supported", False)
             blocks = list(text) if isinstance(text, list) else [{"type": "text", "text": text}]
@@ -5435,7 +5460,12 @@ class Session:
                                 "call_id": tc.call_id})
                 if tcs:
                     steps.append({"tool_calls": tcs, "reasoning": s.reasoning or ""})
-            out.append({"turn": offset + i + 1, "user": t.user_message, "answer": t.answer,
+            out.append({"turn": offset + i + 1,
+                        # 分块 user（2026-12-13）：>1 块 → 数组（前端逐块渲染通知气泡）；
+                        # ≤1 块 → 拼接文本（普通消息/旧档，行为不变）
+                        "user": (list(t.content_blocks) if len(getattr(t, "content_blocks", None) or []) > 1
+                                 else t.user_message),
+                        "answer": t.answer,
                         "summary": t.summary, "steps": steps,
                         "answer_reasoning": t.answer_reasoning or "",
                         "changed": t.changed or []})
@@ -6115,7 +6145,8 @@ def _replay_events(events: list) -> list:
             if cur is not None:
                 turns.append(cur)   # 防御：上个 turn 未等到 turn_end
             cur = Turn(user_message=e.get("user", ""), images=e.get("images", []),
-                       snapshot_sha="", steps=[])
+                       snapshot_sha="", steps=[],
+                       content_blocks=list(e.get("blocks") or []))   # 分块 user 回填（旧档无→空表）
         elif et == "snapshot" and cur is not None:
             cur.snapshot_sha = e.get("sha", "")
             cur.git_head = e.get("git_head", "") or ""   # rewind 撞车检测用（旧档无此字段→空串=不拦）

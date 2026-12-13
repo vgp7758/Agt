@@ -576,12 +576,12 @@ def _worker(agent, work_q, registry, state):
                     batch = _kept
                     if not batch:
                         continue
-                    user_msg, seeds, first_src, _batch_imgs = _merge_batch(batch)
+                    user_msg, seeds, first_src, _batch_imgs, _blocks = _merge_batch(batch)
                     if not user_msg and not seeds:
                         continue
                     state["desc"] = user_msg[:40] or "(后台事件)"
                     agent.run(user_msg, images=_batch_imgs or None, _seeds=seeds or None,
-                              _msg_source=first_src)
+                              _msg_source=first_src, _blocks=_blocks or None)
             except Exception as e:
                 import logging as _lg
                 print(f"\n⚠️ 执行出错：{e}")
@@ -620,8 +620,12 @@ def _merge_batch(batch):
     first_src = 首个后台项的 source（纯手输批为 ""）——传给 run(_msg_source=)，user 事件
     带 source 字段供前端渲染成系统通知气泡（默认折叠）而非蓝色 user 气泡（用户提案 2026-08-30）。
     第四个返回值 images：批内首个非空的用户附图（data URL 列表）——传 agent.run(images=) 走
-    原生多模态（2026-09-29 修：此前 WebUI 上传的截图在 server 侧被丢弃，从未到达 agent）。"""
+    原生多模态（2026-09-29 修：此前 WebUI 上传的截图在 server 侧被丢弃，从未到达 agent）。
+    第五个返回值 blocks（2026-12-13 用户提案：后台消息 content 数组一次性消费）：background 项
+    → <system-reminder pos="inbox" source=…> 块、user 项 → 原文；>1 块时投影走分块形态
+    （_user_content 的 blocks 分支）。user_message 恒为拼接全文（命名/检索钩子/归档/recall 用）。"""
     parts = []
+    blocks = []
     seeds = []
     first_src = ""
     images: list = []
@@ -637,12 +641,14 @@ def _merge_batch(batch):
                                               # 防止用户的话被折进通知气泡
             print(f"\n⏰ [后台触发·{src}] {msg[:120]}")
             parts.append(f"[后台通知·{src}] {msg}")
+            blocks.append(f'<system-reminder pos="inbox" source="{src}">\n{msg}\n</system-reminder>')
             if seed:
                 seeds.append(seed)
         else:  # user
             parts.append(p)
+            blocks.append(p)   # 用户原文也是一个块（混合批里顺序保持）
     user_msg = parts[0] if len(parts) == 1 else "\n\n---\n".join(parts)
-    return user_msg, seeds, first_src, images
+    return user_msg, seeds, first_src, images, blocks
 
 
 def _render_loop(agent, event_q, worker, state, work_q, threshold=10.0, interval=3.0,

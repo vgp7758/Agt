@@ -246,7 +246,9 @@ async function loadHistory(repo, sid){
       turns.map(t=>`
       <div class="turn">
         <div class="kv">第 ${t.turn} 轮</div>
-        <div class="u">👤 ${esc(t.user||'')}</div>
+        <div class="u">${Array.isArray(t.user)
+          ? esc(t.user.map(b => (b.match(/source="([^"]+)"/) ? `[后台通知·${b.match(/source="([^"]+)"/)[1]}] ` : '') + b.replace(/^\s*<system-reminder[^>]*>\s*/, '').replace(/\s*<\/system-reminder>\s*$/, '')).join('\n---\n'))
+          : '👤 ' + esc(t.user||'')}</div>
         ${(t.steps||[]).length?`<div class="steps">🔧 ${t.steps.length} 步（hub 预览不展开工具细节）</div>`:''}
         <div class="a">🤖 ${esc((t.answer||'').slice(0,2000))}${(t.answer||'').length>2000?' …':''}</div>
       </div>`).join('');

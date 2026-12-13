@@ -123,7 +123,7 @@ def _src(name):
 ag_src = _src("agent.py")
 ma_src = _src("multiagent.py")
 chat_src = _src("chat.py")
-check("接线 run() 轮末含对账 while+拦截", "is_consumed_subagent(item[0])" in ag_src and "消费点对账(run轮末)" in ag_src)
+check("接线 run() 轮末含对账 while+拦截", "is_consumed_subagent(_it[0])" in ag_src and "消费点对账(run轮末)" in ag_src)
 check("接线 _worker 含 batch 过滤", "agent.is_consumed_subagent" in chat_src and "if not batch:" in chat_src)
 check("接线 wait_subagents 含登记点", "mark_subagent_consumed" in ma_src and "delivered_ids" in ma_src)
 check("接线 __init__ 含登记表容器", "_consumed_subagent" in ag_src)

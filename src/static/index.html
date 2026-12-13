@@ -1488,7 +1488,28 @@ function renderHistTurn(t, box, isLast){
   // 2026-10-14 时机语义：历史回放的正是“消费时刻的显示”，恢复同款折叠气泡）
   if(t.user){
     const _tu = t.user || '';
-    if(_tu.startsWith('[后台通知·') || _tu.startsWith('[后台触发·')){
+    // 分块 user（2026-12-13：后台消息 content 数组一次性消费）——历史回放逐块渲染折叠通知气泡
+    if(Array.isArray(_tu)){
+      const nrow=document.createElement('div'); nrow.className='row sys';
+      const wrap=document.createElement('div'); wrap.className='bubble';
+      wrap.dataset.turn = t.turn;
+      for(const _b of _tu){
+        const _src=( _b.match(/source="([^"]+)"/)||[])[1]||'';
+        const _inner=_b.replace(/^\s*<system-reminder[^>]*>\s*/,'').replace(/\s*<\/system-reminder>\s*$/,'');
+        const _m = _src ? `[后台通知·${_src}]` : (_inner.startsWith('[后台通知·') ? '' : '[消息]');
+        const cell=document.createElement('div');
+        cell.style.cssText='border-bottom:1px solid var(--line);padding:6px 2px;cursor:pointer';
+        cell.dataset.collapsed='1'; cell.dataset.full=(_m?_m+' ':'')+_inner;
+        cell.textContent=(cell.dataset.full.split('\n')[0].slice(0,120))+' …（点击展开）';
+        cell.onclick=function(){
+          if(cell.dataset.collapsed==='1'){ cell.dataset.collapsed='0'; cell.textContent=cell.dataset.full; }
+          else{ cell.dataset.collapsed='1'; cell.textContent=cell.dataset.full.split('\n')[0].slice(0,120)+' …（点击展开）'; }
+        };
+        wrap.appendChild(cell);
+      }
+      nrow.appendChild(wrap); nrow.dataset.turn = t.turn; box.appendChild(nrow);
+    }
+    else if(_tu.startsWith('[后台通知·') || _tu.startsWith('[后台触发·')){
       const nrow=document.createElement('div'); nrow.className='row sys';
       const nb=document.createElement('div'); nb.className='bubble';
       nb.dataset.collapsed='1'; nb.dataset.full=_tu;

@@ -3045,7 +3045,8 @@ class Agent:
     # ========== ReAct 主循环 ==========
     def run(self, user_message: str, images: Optional[list] = None,
             _autonomous_continue: bool = False, _seeds: Optional[list] = None,
-            _resume_current: bool = False, _msg_source: str = "") -> str:
+            _resume_current: bool = False, _msg_source: str = "",
+            _blocks: Optional[list] = None) -> str:
         """
         :param user_message: 用户消息（自主继续时为自动生成的提示）
         :param images: 图片列表
@@ -3056,6 +3057,9 @@ class Agent:
                         session._current（resume_interrupted 弹回的轮）续 ReAct 循环：
                         user/steps 原样在投影里，跳过 before_turn 钩子与 user 事件（首轮已发过），
                         注入 resume 旁注引导模型从断点续做、不重复已完成步骤。
+        :param _blocks: 内部用——本轮 user 消息的分块（2026-12-13 用户提案：后台送达的消息在轮
+                        边界一次性消费，content 数组每条一个 <system-reminder pos="inbox"> 块）。
+                        非空且 >1 块时投影走分块形态；user_message 恒为拼接全文（钩子/归档用）。
 
         运行态标志（2026-10-29 worker-p_b9cc8f72 双循环并发实锤修复）：run 进入即置
         _react_running=True、finally 复位——multiagent.deliver_notice 的忙判定读它
@@ -3084,14 +3088,16 @@ class Agent:
             except Exception:
                 pass
         msg, auto_flag, imgs = user_message, _autonomous_continue, images
+        blocks = list(_blocks or [])   # 本轮 user 分块（后台批量消费形态）；用完即清
         seeds = _seeds or []   # 本轮迭代要预置的合成 Step（后台事件）；用完即清空
         self._react_running = True
         try:
-            return self._run_loop(msg, auto_flag, imgs, seeds, _resume_current, _msg_source)
+            return self._run_loop(msg, auto_flag, imgs, seeds, _resume_current, _msg_source, blocks)
         finally:
             self._react_running = False
 
-    def _run_loop(self, msg, auto_flag, imgs, seeds, _resume_current: bool, _msg_source: str) -> str:
+    def _run_loop(self, msg, auto_flag, imgs, seeds, _resume_current: bool, _msg_source: str,
+                  blocks=None) -> str:
         while True:
             # expect_reply 协议（2026-09-17·用户提案）：消息头 ⟨expect_reply:url⟩=发起方
             # remote_message(expect_reply=True) 派活后期望回执——剥头挂轮元数据（模型看不到
@@ -3108,7 +3114,8 @@ class Agent:
                 msg = self.session._current.user_message
                 _resume_current = False
             else:
-                self.session.start_turn(msg, imgs)
+                self.session.start_turn(msg, imgs, blocks=blocks or None)
+                blocks = None   # 分块只对本次开轮生效（自主继续/轮末接力重新取）
                 # 主 Agent 轮次推进 → registry（团队投影"近 30 轮活跃窗口"的基准，用户提案 2026-09-20）
                 if self.agent_id == "_main_" and getattr(self, "registry", None):
                     self.registry.set_turn(len(self.session.turns) + 1)
@@ -3546,14 +3553,17 @@ class Agent:
                             # 消费点对账 B（2026-11 治双消费）：已由 wait_subagents 交付的
                             # sub-agent 回执副本（_inbox_thread 抢跑进 work_q 致多 agent 去重
                             # 删 inbox 扑空）在此拦截丢弃，继续取下一条未消费项。
-                            while True:
-                                item = self.pop_inbox()
-                                if item is None:
-                                    break
-                                if self.is_consumed_subagent(item[0]):
-                                    _LOG.warning("消费点对账(run轮末)：丢弃已交付的 sub-agent 回执副本（%s），防双消费", item[0])
-                                    continue
-                                break
+                            def _pop_one():
+                                # 取一条未消费条目；sub-agent 回执副本拦截丢弃继续取
+                                while True:
+                                    _it = self.pop_inbox()
+                                    if _it is None:
+                                        return None
+                                    if self.is_consumed_subagent(_it[0]):
+                                        _LOG.warning("消费点对账(run轮末)：丢弃已交付的 sub-agent 回执副本（%s），防双消费", _it[0])
+                                        continue
+                                    return _it
+                            item = _pop_one()
                             if item:
                                 src, next_msg, seed = item
                                 if src == "pending_each":
@@ -3562,11 +3572,36 @@ class Agent:
                                     # 的形参、下一轮迭代会沿用；上一轮若由后台通知触发，不清会把用户排队的
                                     # 需求显示成系统通知气泡）。source 清空后 before_turn 检索钩子照常跑。
                                     _msg_source = ""
-                                else:
-                                    self._emit({"type": "background_trigger", "source": src,
-                                                "text": next_msg[:100], "seed": bool(seed)})
-                                msg, auto_flag, imgs, continue_loop = next_msg, False, None, True
-                                seeds = [seed] if seed else []   # 下一轮迭代预置该合成 Step
+                                    msg, auto_flag, imgs, continue_loop = next_msg, False, None, True
+                                    seeds = [seed] if seed else []   # 下一轮迭代预置该合成 Step
+                                    break
+                                # 一次消费（用户提案 2026-12-13）：把 inbox 剩余的后台条目一并取出——
+                                # 合成一条 user message，content 数组每条一个 <system-reminder pos="inbox"
+                                # source=…> 块（此前逐条成轮：同刻积压 N 条通知 = N 轮空转；拼一条长文本
+                                # 又丢分块结构）。pending_each 逐条条目放回队头不批量（逐条成轮语义不变）。
+                                batch_items = [(src, next_msg, seed)]
+                                while True:
+                                    _it2 = _pop_one()
+                                    if _it2 is None:
+                                        break
+                                    if _it2[0] == "pending_each":
+                                        with self._inbox_lock:
+                                            self.inbox.appendleft(_it2)
+                                        self._inbox_persist_rewrite()
+                                        break
+                                    batch_items.append(_it2)
+                                blocks_next = [f'<system-reminder pos="inbox" source="{s}">\n{m}\n</system-reminder>'
+                                               for s, m, _sd in batch_items]
+                                joined = ("\n\n" + "---\n\n").join(f"[后台通知·{s}] {m}" for s, m, _sd in batch_items) \
+                                    if len(batch_items) > 1 else f"[后台通知·{src}] {next_msg}"
+                                _msg_source = batch_items[0][0]   # 首条来源（user 事件 source 字段，前端通知气泡分流）
+                                self._emit({"type": "background_trigger", "source": src,
+                                            "text": (next_msg[:100] if len(batch_items) == 1
+                                                     else f"{next_msg[:80]} 等 {len(batch_items)} 条后台消息"),
+                                            "seed": bool(seed)})
+                                msg, auto_flag, imgs, continue_loop = joined, False, None, True
+                                seeds = [_sd for _s, _m, _sd in batch_items if _sd]   # 各条 seed 合成 Step
+                                blocks = blocks_next
                                 break
                             # 用户插话兜底：answer 前到达但没赶上步边界注入（如 answer_reasoning
                             # 期间插话）→ pending_messages 残留。此前无消费点：消息滞留到用户

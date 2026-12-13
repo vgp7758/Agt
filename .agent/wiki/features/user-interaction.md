@@ -1225,6 +1225,59 @@ rec = {"tool": "check_bg_task", "args": {"task_id": bg_id},
 
 **教训（两轮迭代的根因）**：第一版砍显示时没有区分「到达」与「消费」两个时刻的语义差异——到达刷屏是真痛点，但消费显示是用户判断"Agent 正在干什么"的关键信号，一刀切把两者一起埋了。**改交互前先问：这个信息在哪一刻对用户有决策价值？**
 
+## inbox 轮边界一次性消费：批量合成 content 数组分块（2026-12-13，用户提案，commit 6c1c8b8 已推送）
+
+> 用户请求原文：「现在后台送达的消息在轮边界看起来是一条一条消费的吧，我想调整为在一条 message 的 content 数组里一次性消费吧」。改动：`src/session.py`（Turn 分块字段 + 事件落盘 + 读档回填 + 历史 API）+ `src/agent.py`（`run(_blocks)` → `_run_loop` → `start_turn(blocks=)` 透传链）+ 前端两页（分块通知气泡渲染）。commit `6c1c8b8` 已推送。
+
+### 改动前 → 改动后
+
+- **前**：`run()` 轮末 `pop_inbox()` **逐条**弹出、一条开一轮——同刻积压 N 条后台通知 = N 轮空转。worker 批合并路径（`_merge_batch`）虽能拼成一条，但只是 `[后台通知·xxx] … --- …` 长文本拼接，**分块结构丢失**。
+- **后**：轮边界把 inbox 可见条目**一次性取出**，合成**一条 user message、content 为数组**——每块一个带来源的 system-reminder：
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "<system-reminder pos=\"inbox\" source=\"调度器/服务名\">\n消息原文\n</system-reminder>"},
+  {"type": "text", "text": "<system-reminder pos=\"inbox\" source=\"bg_task\">\n…\n</system-reminder>"}
+]}
+```
+
+LLM 看到结构化分块；前端实时与历史回放**逐块渲染折叠通知气泡**（带 source 标签、点击展开）——与 [user 消息语义标签](#user-消息语义标签--后台通知轮-vs-用户轮2026-08-30用户提案批首归属-commit-803b3a5) 的通知气泡同族形态。
+
+### 持久化链（src/session.py）
+
+| 件 | 说明 |
+|---|---|
+| `Turn.content_blocks: list` | 新字段——本轮 user 消息的分块（空表 = 普通消息） |
+| `start_turn(user_message, images, blocks=None)` | 开轮传入分块；`turn_start` 事件带 `blocks` |
+| `finish_turn` / turn_end 事件 | 分块随 `turn_end` 落盘（`ev["blocks"]`）——读档重放回填 |
+| 读档（`turn_start` 分支） | `content_blocks=list(e.get("blocks") or [])`——旧档无此字段 → 空表，行为不变 |
+| 历史 API（历史轮 dict） | **>1 块 → `"user"` 为数组**（前端逐块渲染通知气泡）；**≤1 块 → 拼接文本**（普通消息/旧档走原字符串路径） |
+
+### Agent 侧透传（src/agent.py）
+
+`run(..., _blocks=None)` → `blocks = list(_blocks or [])` → `_run_loop(..., blocks)` → `start_turn(msg, imgs, blocks=blocks or None)`；**分块只对本次开轮生效**——用后即清，自主继续/轮末接力重新取（与 `_seeds` 同款语义）。
+
+### 兼容性边界（都保住）
+
+| 项 | 行为 |
+|---|---|
+| 普通单条消息 / 单条后台通知 / 旧档 | **完全不变**（≤1 块走 `user_message` 字符串，前端按前缀识别的旧逻辑照常） |
+| `user_message` 归档文本 | 恒为拼接全文——命名钩子 / before_turn 检索 / recall 全文检索口径不变 |
+| `/pending -each` 逐条成轮 | **不批量**——放回队头逐条弹（2026-11-27 裁定语义不变，见上节「模式参数」；该节表格「run 轮末 pop_inbox 逐条弹出」的描述对本节的批量路径已被本节升级，`-each` 除外） |
+| sub-agent 回执对账拦截 | 原样保留在 `_pop_one()` 里 |
+| `/resume` 读档后历史渲染 | blocks 随档持久化，重放同形态 |
+
+### 验证
+
+- **L3 全绿 26/26**：Session 分块链路六场景（投影数组 / 归档数组 / 读档重放回填 / 单块回退字符串 / 普通消息不变 / 混合批含用户块）+ `_merge_batch` 五元组 + `test_consumed_subagent_recon`（含 worker 批合并真调——接线断言随源码重构同步更新）
+- 邻域回归 rc=0：`test_pending_modes` / constr_buf / reasoning_db；py 编译 + 两页面 `node --check` 过
+
+### 生效
+
+本实例和其它实例 `/restart` 后，下一条后台消息即按新形态消费；前端分块气泡渲染刷新浏览器即可见（旧档不受影响）。
+
+**关联**：[/pending 模式参数](#模式参数--each--merge逐条成轮-or-合并成一轮2026-11-27用户裁定)（each 逐条语义唯一豁免批量化）、[user 消息语义标签](#user-消息语义标签--后台通知轮-vs-用户轮2026-08-30用户提案批首归属-commit-803b3a5)（通知气泡判别机制）、[气泡交互](bubble-interaction.md)、[多 Agent 体系](../architecture/multi-agent.md)（inbox 三层消费机制）。
+
 ## 并行钩子「执行中」状态跟踪修复（2026-08-19）
 
 **问题**：两个 before_turn 钩子并行执行时，第二个「执行中」UI 覆盖第一个的引用 → 第一个永远闪烁不消失

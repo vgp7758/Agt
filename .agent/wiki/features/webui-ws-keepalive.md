@@ -52,3 +52,14 @@ hub 页/直连页 `current_history` 补历史 → 状态点短暂红一下即恢
 
 - [实例 Hub](../architecture/instance-hub.md)（hub 侧 ping 直答、后记六/七/八）
 - [多实例组网](../architecture/multi-instance.md)（hub 形态与直连形态的组网全景）
+## 后记（2026-12-13）：第三层闭环——hub 侧僵尸页签清扫 + pong bridge 位（commit 7fac73d）
+
+后记十五的两层前端加固（事件帧独立计时 + 90s HTTP 对账）之后半开死区仍持续，2026-12-13 补最后两层（详见 [实例 Hub · 后记十八](../architecture/instance-hub.md)）：
+
+- **hub 侧主动清扫**（src/instance_hub.py `_page_keepalive`）：fire-and-forget 的 `_notify_pages` 对半开页签永远「成功」，僵尸页签无限吃事件进黑洞——hub 周期探活：页签空闲 >25s 发应用层 ping（页端回 action ping 刷 `last_seen`），**>90s 无任何入帧判僵尸主动 close** → 页端 onclose 触发既有自动重连链恢复视图。远端别名连接（`/<repo>/ws`）同样被清扫。
+- **pong 带 bridge 位**：`{"type":"pong","bridge":online}`——页端对账可区分「hub↔页面活着但桥死」；看门狗在 `bridge=false` 时**直接换连接**，不再把 HTTP `/api/status` 对账失败误判成「网络问题自理」。
+- **同轮挖出的根因 bug**：src/chat.py `hub_main` 的 `loop = None` 恒未赋值 → `_sink` 的 `call_soon_threadsafe` 恒抛 AttributeError 被静默吞——**hub 桥实时事件上行从上线起全丢**。修复一行（`get_running_loop()`）+ 断连窗口 `_replay` 重放缓冲（deque 500，重连先重放）。看门狗只能救「连接活着」，救不了「上游从来没发过」。
+
+生效：hub 需重启；页面需 Ctrl+F5 拿新前端。
+
+

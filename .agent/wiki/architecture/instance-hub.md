@@ -110,9 +110,12 @@ repo 实例子进程列表卡（状态灯 online/进程在/离线 + pid + 内存
 2. **自动回收/idle 杀**：用户裁定本期全手动；若做，需先解决"agent 空闲时仍有
    schedule/services/bg_task 状态"的误杀判据（今日讨论：空闲≠可杀，碎片残留问题）。
 3. **turn 级休眠/轮边界释放**：前轮讨论结论——hub 路线成立（本页落地）后再议。
-4. 桥模式限制（已知、可接受）：子 Agent 事件的 target 过滤退化为全页面广播（hub 模式
-   `_clients` 恒空）；页面重连无事件重放（前端 current_history 重取兜底）；watchdog
-   未接入 headless 形态。
+4. 桥模式限制：子 Agent 事件的 target 过滤退化为全页面广播（hub 模式 `_clients` 恒空）；
+   ~~页面重连无事件重放（前端 current_history 重取兜底）~~ ✅ 已闭环（2026-12-13，
+   commit 7fac73d——断连窗口 `_replay` 重放缓冲，见后记十八）；~~watchdog 未接入
+   headless 形态~~ ✅ 部分闭环（2026-12-11/13——页面侧看门狗两形态共用 + hub 侧
+   僵尸页签清扫 + 事件链根因修复，见后记八/十五/十八；headless 实例进程内的
+   agent_watchdog 仍未接入，属后记十五口径外）。
 5. **端口冲突**：dashboard（`agt-web --dashboard`）默认也是 9100——同机共存需错开
    `--port`（本期未做互斥探测）。
 
@@ -582,4 +585,55 @@ hub 桥里的实例是**子进程 headless、没有端口**。独立实例 `remo
 **已知特性（非 bug）**：hub 预览走与实例相同的 `Session.load` 渲染链路，重仓库**冷读**十几秒到一分钟（首点「离线渲染中…」），之后按 events mtime 缓存（命中 0~3s）。提速（预览只读末尾 N 轮免全量 load）是另一件事。
 
 **测试**：test/test_instance_hub.py 增断言——`_list_sessions_sync` 返回条目带 `last_active` ≈ events.jsonl mtime。
+
+## 后记十八：半开死区第三层闭环 + 意外根因——hub 桥实时事件上行从上线起全丢（2026-12-13，commit 7fac73d 已推送）
+
+用户实锤「断线不显示 + emit 收不到」在[后记十五](#后记十五ws-半开死区再加固事件帧独立计时--90s-http-对账2026-12-12用户实锤断线不显示--emit-收不到持续)两层加固后仍持续。本轮按三层方案根治，写 e2e 测试时**顺藤摸瓜挖出一个更大的既有根因 bug**。
+
+### ★ 根因 bug：hub 桥实时事件上行从功能上线起就全丢（src/chat.py）
+
+- **根因**：`hub_main` 里 `loop = None` 是**全函数唯一赋值**；`_sink` 在线分支调 `loop.call_soon_threadsafe(...)` → **恒抛 AttributeError → 被 `except: pass` 静默吞**。
+- **后果**：hub 桥模式的实时事件上行（thinking/step/llm_log/answer）**一条都没到达过页面**——页面能看到的只有 rpc 往返（发消息 ack、拉历史、会话列表）和重连时 `current_history` 拉的历史。这正是用户反复遇到「hub 形态跑着跑着收不到」的**最深层根因**。
+- **修复**：`_main_async` 里 `loop = asyncio.get_running_loop()`。
+- **发现路径**：给重放逻辑写 e2e 测试（`test_headless_mode_bridge` 扩展）——第一次有测试**真正走 sink→q→writer 链路**就红了，顺链路定位。
+- **教训**：旧冒烟用 mock 没走真实链路，「功能从未生效」这种 bug 只有走真链路的测试才暴露得出——「测试绿 ≠ 链路通」的又一实例。
+
+### ① 断口丢失：断连窗口重放缓冲（src/chat.py）
+
+- `_replay = deque(maxlen=500)`：桥断窗口 sink 直投这里（有界，溢出丢最老）；
+- 断连 `finally` 把 q 残余（writer 卡死积压）排空进 `_replay`——此前随 q 被替换一起 GC 丢失；
+- 重连握手后**先重放缓冲再发新事件**（顺序保真）——事件不再随断口静默丢失。
+- 对账：P1-4「页面重连无事件重放（前端 current_history 重取兜底）」就此闭环。
+
+### ② 僵尸页签清扫：hub 主动探活闭环（src/instance_hub.py `_page_keepalive`）
+
+`_notify_pages` 的 fire-and-forget 对半开页签**永远「成功」**——TC 路径死后 close 帧走不到浏览器，页签永远留在 pages 里吃事件（服务端扇出全进黑洞且无任何报错）。hub 侧主动闭环：
+
+- `PageClient` 新增 `last_seen` 字段——`_page_loop` 里**任何入帧都算活**；
+- 周期清扫（`on_startup`/`on_cleanup` 挂任务）三常量：
+  | 常量 | 值 | 语义 |
+  |---|---|---|
+  | `_PAGE_PING_IDLE` | 25s | 空闲超过 → hub 发**应用层 ping**（页端回 action ping 刷 last_seen；后台页签的 onmessage 不受浏览器节流，能回） |
+  | `_PAGE_STALE_AFTER` | 90s | 无任何入帧 → 判僵尸（半开/冻结）**主动 close** → 浏览器收到 close → 页端 onclose → 自动重连恢复视图 |
+  | `_PAGE_SWEEP_EVERY` | 15s | 清扫周期 |
+- 远端别名连接（后记十六 `/<repo>/ws`）同样被清扫。
+
+### ③ 桥死盲区：pong 带 bridge 位（src/instance_hub.py + src/static/index.html）
+
+pong 升级为 `{"type": "pong", "bridge": online}`——页端对账可区分「hub↔页面活着但桥死」。前端看门狗（后记十五的事件帧独立计时 + 90s HTTP 对账）在 `bridge=false` 时**直接换连接**，不再把 HTTP `/api/status` 对账失败误判成「网络问题自理」。
+
+### 验证
+
+- **pytest 23/23**：`test_headless_mode_bridge` 扩展为重放 e2e（tick 泵 0.15s/条 → hub 强关桥 → 断口 tick 落缓冲 → 5s 重连重放 → 页面收到序列**无跳号**——正是这个测试暴露了 loop bug）；新增 `test_page_keepalive_sweep`（回 ping 的活页签不误杀、僵尸被清扫）。
+- **生产级实测**：comfy（2062 轮大会话）page WS 挂着发一条消息 → 实时收到 `user → llm_log×N → step → … → answer: 'pong'`——**loop 修复后实时事件链第一次真正在生产工作**。
+
+### 生效方式
+
+- hub 已重启加载新代码；其它 repo 实例下次被 hub 拉起自动带 chat.py 修复；
+- 用户打开的 hub 形态页面需 **Ctrl+F5** 一次拿新前端（ping 回发 + 桥死对账分支）。
+
+### 相关页面
+
+- 后记八（WS 保活回声起点）、后记十五（半开死区再加固）——本条是这两条线的**第三层闭环**；
+- 前端看门狗全貌见 [WebUI WS 保活看门狗](../features/webui-ws-keepalive.md)。
 

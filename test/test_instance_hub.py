@@ -433,12 +433,17 @@ def test_headless_mode_bridge(env, tmp_path, monkeypatch):
     (sdir / "events.jsonl").write_text("", encoding="utf-8")
 
     # mock 装配：假 agent / 假 MCP / workspace 指临时
+    tick_n = {"n": 0}
+
     class FakeAgent:
         model_name = "fake-model"
         tools = []
         registry = None
         busy = False
         _stop_flag = False
+
+        def __init__(self, on_event=None):
+            self._on_event = on_event or (lambda e: None)
 
         def pop_inbox(self, skip=None):
             return None
@@ -449,6 +454,19 @@ def test_headless_mode_bridge(env, tmp_path, monkeypatch):
         def shutdown(self):
             pass
 
+        def start_ticks(self):
+            """tick 事件源（重放断言用）：0.15s 一条递增 tick 事件经 on_event→sink；
+            桥断窗口的 tick 落实例侧 _replay，重连后重放——页面收到的 n 序列应无空洞。"""
+            import threading as _th
+
+            def _pump():
+                while not self._stop_flag:
+                    self._on_event({"type": "tick", "n": tick_n["n"]})
+                    tick_n["n"] += 1
+                    time.sleep(0.15)
+
+            _th.Thread(target=_pump, daemon=True).start()
+
     class FakeMCP:
         def connect_from_config(self, path):
             pass
@@ -456,7 +474,14 @@ def test_headless_mode_bridge(env, tmp_path, monkeypatch):
         def shutdown(self):
             pass
 
-    monkeypatch.setattr(chat_mod, "build_agent", lambda *a, **k: FakeAgent())
+    _fa_holder = {}
+
+    def _fake_build(*a, **k):
+        fa = FakeAgent(on_event=k.get("on_event"))
+        _fa_holder["agent"] = fa
+        return fa
+
+    monkeypatch.setattr(chat_mod, "build_agent", _fake_build)
     monkeypatch.setattr(chat_mod, "MCPManager", FakeMCP)
     monkeypatch.setattr(chat_mod, "WORKSPACE", ws1)
 
@@ -494,12 +519,45 @@ def test_headless_mode_bridge(env, tmp_path, monkeypatch):
             resp = await _collect(page, lambda d: d.get("type") in ("config", "config_scoped", "system"),
                                   timeout=20)
             assert resp
-        srv.submit(scenario(), timeout=90)
+            # —— 重放断言（2026-12-13 半开死区①）：tick 泵持续产事件 → hub 强关实例桥 →
+            # 断口 tick 落实例 _replay（q 残余随断连排空并入）→ hub_main 5s 重连 → 握手后
+            # 先重放再发新事件。页面收到的 n 序列应无跳号（断口事件一条不丢）。
+            _fa_holder["agent"].start_ticks()
+            seen = []
+
+            def _tick_collector(d):
+                if d.get("type") == "tick":
+                    seen.append(int(d.get("n", -1)))
+                return len(seen) >= 5
+
+            await _collect(page, _tick_collector, timeout=15)
+            pre_max = max(seen)
+            seen.clear()
+            await hub.instances[repo].ws.close()          # hub 侧强关桥（模拟 hub 重启/网络断）
+            t0 = time.time()
+            while time.time() - t0 < 30:
+                h2 = hub.instances.get(repo)
+                if h2 is not None and h2.online:
+                    break
+                await asyncio.sleep(0.2)
+            else:
+                pytest.fail("实例桥 30s 内未重连")
+            await _collect(page, _tick_collector, timeout=20)
+            assert seen, "重连后未收到 tick"
+            assert seen[0] <= pre_max + 2, \
+                f"断口 tick 丢失：重连后首条 n={seen[0]}，断开前 max={pre_max}（头部 {seen[:10]}）"
+            gaps = [(a, b) for a, b in zip(seen, seen[1:]) if b - a > 1]
+            assert not gaps, f"tick 序列跳号 {gaps[:5]}（头部 {seen[:12]}）"
+        srv.submit(scenario(), timeout=120)
         await_page_close = page.close()
         srv.submit(await_page_close, timeout=10)
     finally:
         # shutdown 优雅退出：hub stop → 实例收 shutdown → hub_main 线程结束
         #（注意走 srv.submit——run_coroutine_threadsafe 到 hub loop；hub 对象自身无 submit）
+        try:
+            _fa_holder["agent"]._stop_flag = True   # 停 tick 泵
+        except Exception:
+            pass
         try:
             srv.submit(hub.stop_instance(repo), timeout=20)
         except Exception:
@@ -634,6 +692,59 @@ def test_hub_page_ping_pong(env):
         finally:
             await ws.close()
     srv.submit(scenario(), timeout=30)
+
+
+def test_page_keepalive_sweep(env, monkeypatch):
+    """页签僵尸清扫（2026-12-13 半开死区②）：hub 主动探活闭环——空闲 >阈值 发应用层
+    ping（{"type":"ping","hub":true}），回 action ping 的活页签不被误杀；不回帧的
+    僵尸 >STALE 后被主动 close（服务端不再向黑洞扇出）。"""
+    hub, srv = env["hub"], env["srv"]
+    repo = env["key1"]
+    monkeypatch.setattr(ih, "_PAGE_SWEEP_EVERY", 0.2)
+    monkeypatch.setattr(ih, "_PAGE_PING_IDLE", 0.3)
+    monkeypatch.setattr(ih, "_PAGE_STALE_AFTER", 1.2)
+
+    async def scenario():
+        dead = await srv._page_client(repo)    # 僵尸页签：连上后永不回帧
+        live = await srv._page_client(repo)    # 活页签：收到 hub ping 即回 action ping
+
+        async def _keepalive():
+            # 注意：fixture 启动时 sweeper 第一轮 sleep 用的是默认 15s（monkeypatch 只影响
+            # 后续循环）——本页签在首个大周期内收不到 ping，receive 超时要 continue 不能死
+            while True:
+                try:
+                    m = await live.receive(timeout=3)
+                except (asyncio.TimeoutError, TimeoutError):
+                    continue
+                if m.type != WSMsgType.TEXT:
+                    return
+                if json.loads(m.data).get("type") == "ping":
+                    await live.send_json({"action": "ping"})
+
+        task = asyncio.ensure_future(_keepalive())
+        try:
+            # 僵尸：hub 会先发 ping（不回）→ STALE 后被 close → receive 得关闭帧。
+            # 首个大周期（fixture 挂的默认 15s sleep）内不会有 sweep 动作 → 超时 continue
+            t0 = time.time()
+            closed = False
+            while time.time() - t0 < 22:
+                try:
+                    m = await dead.receive(timeout=max(0.5, 22 - (time.time() - t0)))
+                except (asyncio.TimeoutError, TimeoutError):
+                    continue
+                if m.type in (WSMsgType.CLOSED, WSMsgType.CLOSE, WSMsgType.ERROR):
+                    closed = True
+                    break
+            assert closed, "僵尸页签 22s 内未被清扫关闭"
+            # 活页签：回 ping 刷 last_seen → 不被杀（连接仍开）
+            assert not live.closed, "回 ping 的活页签被误杀"
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.gather(dead.close(), live.close(), return_exceptions=True)
+
+    srv.submit(scenario(), timeout=60)
+    assert not (hub.pages.get(repo) or []), "清扫后 pages 应无残留（页签已各自关闭）"
 
 def test_hub_static_pages(env, monkeypatch):
     """实例页根路径别名 + 路径补丁（用户实锤 2026-12-11：hub 代服务形态下 dock 按钮

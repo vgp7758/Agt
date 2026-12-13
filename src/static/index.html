@@ -588,6 +588,7 @@ let _wsLastEvent = 0;
 let _wsLastPing = 0;
 let _wsWatch = null;
 let _wsReconciling = false;
+let _wsBridge = null;      // 最近一次 pong 的 bridge 位（hub↔实例桥状态；null=未知/直连形态）
 
 async function _wsReconcile(){
   // busy 对账（事件链死区探测）；30s 节流由调用方保证
@@ -630,6 +631,13 @@ function _wsWatchdog(){
     }
     // ③ 事件链对账：90s 无任何非心跳帧（pong 正常回也算心跳）才触发，30s 节流
     if(now - _wsLastEvent > 90000 && now - _wsLastPing < 20000 && !_wsReconciling){
+      if(_wsBridge === false){                    // 桥死已知（2026-12-13）：hub↔实例桥断——
+        try{ ws.onclose = null; ws.close(); }catch(e){}   // 不再走 HTTP 对账（注定失败被误判
+      connectWS();                                        // "网络问题自理"），直接换页面连接
+      try{ pushLogEntry('info','⚠️ 实例桥断开（hub 自动重连实例中）——页面连接已重建'); }catch(e2){}
+      _wsLastEvent = now;
+      return;
+    }
       _wsLastEvent = now - 60000;   // 节流：对账失败 30s 后才可再试
       _wsReconcile();
     }
@@ -3338,6 +3346,11 @@ function onWSMessage(ev){
      if(!_am) return;
    }
   try{
+  // hub keepalive 探活（2026-12-13）：hub→页 {"type":"ping"}（页签空闲 25s+ 才发）→
+  // 回 action ping 刷 hub 侧 last_seen（防被僵尸清扫误杀；后台页签 onmessage 不受节流能回）；
+  // pong 带 bridge 位 → 记录（watchdog 对账区分"桥死"与"网络问题"）
+  if(m.type==='ping' && m.hub){ try{ws.send(JSON.stringify({action:'ping'}));}catch(e0){} return; }
+  if(m.type==='pong' && typeof m.bridge==='boolean'){ _wsBridge=m.bridge; return; }
   // 插件事件分发（AgtPlugin SDK）：订阅者先吃（不拦截）；卡片渲染器命中即渲染并终止默认处理
   if(window.AgtPlugin && AgtPlugin._dispatch(m)===false) return;
   switch(m.type){

@@ -1108,7 +1108,12 @@ def hub_main(hub_url: str):
     _recover_restart_env(agent, work_q, registry, state)
 
     # ---- 桥接段（asyncio：注册 WS + 事件上行 + rpc 下行）----
-    holder = {"q": None}          # 当前连接的出站事件队列（重连换新的；断连期事件丢弃——hub 侧同步标 offline）
+    import collections as _collections
+    holder = {"q": None}          # 当前连接的出站事件队列（重连换新的）
+    # 断连缓冲（2026-12-13 半开死区①）：桥断窗口 sink 直投这里（有界，溢出丢最老），
+    # 重连握手后先重放——事件不再随断口静默丢失。writer 卡死时 q 里的积压在断连
+    # finally 排空进本缓冲（此前随 q 被替换一起 GC 丢失）。
+    _replay = _collections.deque(maxlen=500)
     loop = None
 
     def _sink(ev):
@@ -1116,6 +1121,14 @@ def hub_main(hub_url: str):
         if q is not None:
             try:
                 loop.call_soon_threadsafe(q.put_nowait, ev)
+            except Exception:
+                try:
+                    _replay.append(ev)   # 入队失败（loop 死/关）：落缓冲随重连重放
+                except Exception:
+                    pass
+        else:
+            try:
+                _replay.append(ev)       # 桥断窗口：缓冲待重放
             except Exception:
                 pass
 
@@ -1161,6 +1174,16 @@ def hub_main(hub_url: str):
                                        # turns 双重 getattr：mock/极简 agent 可能没有 session 属性
                                        "turns": len(getattr(getattr(agent, "session", None), "turns", None) or []),
                                        "models": models_view, "first_run": first_run})
+                        # 断口积压重放（2026-12-13 半开死区①）：先于 writer/reader 启动——
+                        # 重放（旧事件）完成后 writer 再发 q（新事件），顺序保真。
+                        while _replay:
+                            try:
+                                await ws_send({"type": "event", "ev": _replay[0]})
+                            except Exception:
+                                break   # 发送失败：留在缓冲，留给下次重连重试
+                            _replay.popleft()
+                        if _replay:
+                            print(f"[hub-mode] 重连重放未完成（余 {_replay.__len__()} 条留缓冲）")
                         print(f"[hub-mode] ✅ 已连接 hub 并注册：{hub_url}（repo {repo}）")
 
                         class _BridgeWSAdapter:
@@ -1268,11 +1291,23 @@ def hub_main(hub_url: str):
                     print(f"[hub-mode] ⚠️ 桥断开（{type(e).__name__}: {e}）——5s 后重连")
                 finally:
                     holder["q"] = None
+                    # 断连：q 残余（writer 卡死积压）转重放缓冲——随重连重放，不再随 GC 丢失
+                    try:
+                        while True:
+                            _replay.append(q.get_nowait())
+                    except Exception:
+                        pass
                 if stop_evt.is_set():
                     break
                 await _asio.sleep(5)
 
     async def _main_async():
+        nonlocal loop
+        # sink 跨线程投递用（2026-12-13 实锤既有 bug：loop 恒 None → _sink 的
+        # loop.call_soon_threadsafe 恒 AttributeError → except:pass 静默丢——hub 桥模式
+        # 实时事件上行自出生起全部丢失，页面只能靠 rpc 往返/重连拉历史。agent 在 worker
+        # 线程发事件，必须投到桥 loop 的队列）
+        loop = _asio.get_running_loop()
         stop_evt = _asio.Event()
 
         async def _watch_stop():

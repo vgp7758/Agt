@@ -92,6 +92,9 @@ _START_TIMEOUT = 600        # 等 hello 注册总超时（用户实锤 2026-12-1
 _STOP_GRACE = 3             # shutdown 后等优雅退出的秒数
 _WAKE_WAIT = 150            # 显式跨实例请求触发唤醒后的等待上限（轻仓库 ~25s、重仓库可达 2-5min；
                             # 超时不打断拉起——后台继续装配，之后请求即命中在线）
+_PAGE_PING_IDLE = 25        # 页签空闲超过此秒数 → hub 发应用层 ping 探活（页端回 action ping 刷活性）
+_PAGE_STALE_AFTER = 90      # 超过此秒数无任何入帧 → 判僵尸页签（半开/浏览器冻结）主动 close
+_PAGE_SWEEP_EVERY = 15      # 页签探活清扫周期（秒）
 STATIC_DIR = _SRC_DIR / "static"
 
 # 实例页根路径别名（/<repo>/<别名> → src/static/<页面>）——与 server.py 根路由一一对应
@@ -218,6 +221,7 @@ class PageClient:
     ws: "web.WebSocketResponse"
     repo: str
     remote: bool = False     # True = 远端别名连接（/<repo>/ws，跨实例 remote_message/ask）
+    last_seen: float = 0.0   # 最近一次收到页端入帧的时刻（keepalive 僵尸清扫基准）
 
 
 # ============================== 离线历史 reader（复用 session 渲染代码） ==============================
@@ -1011,7 +1015,7 @@ class InstanceHub:
         # 请求（ask 等非离线子集 action）可唤醒实例（见 _handle_page_input）。
         remote = not request.path.startswith("/ws/page/")
         c = PageClient(pid=self._page_seq, ws=web.WebSocketResponse(heartbeat=30), repo=repo,
-                       remote=remote)
+                       remote=remote, last_seen=time.time())
         await c.ws.prepare(request)
         self.pages.setdefault(repo, []).append(c)
         h = self.instances.get(repo)
@@ -1053,6 +1057,7 @@ class InstanceHub:
             async for msg in c.ws:
                 if msg.type != WSMsgType.TEXT:
                     break
+                c.last_seen = time.time()   # 任何入帧都算活（keepalive 僵尸清扫基准）
                 raw = msg.data
                 await self._handle_page_input(c, repo, info, raw)
         except Exception:
@@ -1062,6 +1067,37 @@ class InstanceHub:
             if c in lst:
                 lst.remove(c)
         return c.ws
+
+    async def _page_keepalive(self):
+        """页签僵尸清扫（2026-12-13 半开死区第三层）：_notify_pages 的 fire-and-forget
+        对半开页签永远「成功」——TC 路径死后 close 帧走不到浏览器，页签永远留在 pages
+        里吃事件（服务端扇出全进黑洞，且无任何报错）。hub 主动探活闭环：
+        空闲 >25s → 发应用层 ping（页端回 action ping 刷 last_seen；后台页签的 onmessage
+        不受浏览器节流，能回）；>90s 无任何入帧 → 判僵尸（半开/冻结）主动 close——
+        浏览器收到 close → 页端 onclose → 自动重连恢复视图。远端别名连接同样被清扫。"""
+        while True:
+            await asyncio.sleep(_PAGE_SWEEP_EVERY)
+            now = time.time()
+            for repo, lst in list(self.pages.items()):
+                for c in list(lst):
+                    idle = now - (c.last_seen or now)
+                    if idle > _PAGE_STALE_AFTER:
+                        try:
+                            lst.remove(c)
+                        except ValueError:
+                            pass
+                        try:
+                            await c.ws.close(code=1001, message=b"stale page conn")
+                        except Exception:
+                            pass
+                    elif idle >= _PAGE_PING_IDLE:
+                        try:
+                            await c.ws.send_json({"type": "ping", "hub": True})
+                        except Exception:
+                            try:
+                                lst.remove(c)
+                            except ValueError:
+                                pass
 
     async def _handle_page_input(self, c: PageClient, repo: str, info: RepoInfo, raw: str):
         """页面帧处理：JSON action → 桥转发（在线）/离线子集；文本 → 激活+注入。"""
@@ -1074,9 +1110,11 @@ class InstanceHub:
         if isinstance(d, dict) and d.get("action"):
             action = d.get("action")
             # WS 保活回声（2026-12-11 半开连接根治）：hub 直答不占桥带宽、离线态也不惊动实例；
-            # 前端看门狗 45s 无任何帧（含此 pong）才判半开重连
+            # 前端看门狗 45s 无任何帧（含此 pong）才判半开重连。bridge 字段（2026-12-13）：
+            # 页端对账区分「hub↔页面活着但桥死」——bridge=False 时页端直接换连接，不再把
+            # HTTP /api/status 对账的失败误判成"网络问题自理"
             if action == "ping":
-                await _safe_send(c.ws, {"type": "pong"})
+                await _safe_send(c.ws, {"type": "pong", "bridge": online})
                 return
             # 远端别名连接的显式请求（remote_ask 的 ask 等）：实例休眠 → 唤醒后转发
             # （消息激活语义的延伸：跨实例的显式请求算"发消息"；浏览器页面的轮询类 action
@@ -1632,6 +1670,17 @@ def create_app(hub: InstanceHub) -> web.Application:
     # client_max_size 是 Application 参数（aiohttp 默认 1MB——桥转发/大文件回传会 413；
     # pro_1790055784044 同族坑。首次误传给 run_app 导致 hub 启动即崩，2026-12-11 实锤）
     app = web.Application(client_max_size=512 * 1024 * 1024)
+
+    async def _start_keepalive(app):
+        app["keepalive_task"] = asyncio.ensure_future(hub._page_keepalive())
+
+    async def _stop_keepalive(app):
+        t = app.get("keepalive_task")
+        if t is not None:
+            t.cancel()
+
+    app.on_startup.append(_start_keepalive)
+    app.on_cleanup.append(_stop_keepalive)
     app.router.add_get("/", hub.hub_page)
     app.router.add_get("/hub.html", hub.hub_page)
     app.router.add_get("/ws/instance/{repo}", hub.ws_instance)

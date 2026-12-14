@@ -918,6 +918,20 @@ provider 403（flatkey 欠费）
 
 **环境层顺带澄清**：本轮改动一度「磁盘改了页面不变」——排查发现本机 pip 安装实例跑的是 **site-packages 实体包**而非 repo（editable 装不上：三个 agt-web.exe 互相锁 exe），已把 repo 最新代码同步回 site-packages 收口，见 [ops · site-packages 实体](../guides/ops.md#磁盘改了但页面不生效pip-实例跑的是-site-packages-实体不是-repo2026-10-04)。
 
+### 后记：收藏刷新即丢——provider 覆盖重建抹掉 favorites，_EXTRA_STATE_KEEP 补白名单（2026-12-14，用户实锤，commit 86e2abb）
+
+**用户实锤（2026-12-14）**：web 上收藏轮后一刷新页面收藏就没有了——`POST /api/favorite` 返回 ok，落盘即丢。
+
+**存储位置澄清**：收藏轮**不在 SQLite**（.db 只有 reasoning/toollog/render_chars 等表），存 session 目录旁车 `extra_state.json`（meta.json 瘦身拆分 2026-11 起的形态）的 `favorites` 数组；写入链 `/api/favorite` → `session.extra_state["favorites"]` → `_autosave()` 随 meta 同代际落旁车 → 刷新读档经 `session_history` 事件带回前端。
+
+**根因**：`save()` 落盘前 `_capture_state()` 跑 provider 覆盖式重建——provider 不输出的键全被清掉，仅豁免 `_` 前缀键和 `_EXTRA_STATE_KEEP` 清单。`favorites` 不带下划线、又不在清单里 → **收藏后第一次 autosave 就把它从磁盘抹掉**；前端当次 ok 是内存副本还在。这是 2026-11-27 `_agent_meta`/`_pending_explores` 被抹同族问题的漏网之鱼——那次只加了 `_` 前缀豁免，漏了无下划线的直写键。
+
+**修复（src/session.py，一行）**：`_EXTRA_STATE_KEEP` 增加 `"favorites"`。验证：L3 模拟 provider 覆盖重建后 favorites 保留、对照组确认清单语义未放宽、`test_agent_meta_persistence` 7/7 过。
+
+**注意**：① 生效需 `/restart`（session.py 是已加载模块）；② **此前已丢的收藏找不回**——旁车每次落盘整体覆盖、无旧值留底，重新收藏即可。
+
+**家族谱系**：同族「覆盖式重建抹掉直写键」案例——schedules 走 `capture_runtime_state` 收集清单申报（[background-scheduler · 三 bug 叠加](../features/background-scheduler.md#后记三-bug-叠加持久化从未生效metajson-从未出现-schedules2026-09-18--二commit-e22062c用户实锤)）、`_agent_meta` 走 `_` 前缀豁免；favorites 是首个进 `_EXTRA_STATE_KEEP` 白名单的无下划线直写键。新直写键二选一：进收集清单申报，或进 KEEP 白名单。
+
 ## 与后端的关系
 
 - 气泡内容由 `agent.py` 事件流 `_emit` → WS broadcast → 前端渲染；**所有事件统一携带 `agent_id` 字段**（主=`_main_`，子 Agent=各自 id，`setdefault` 兜底）——前端 answer 分页 / trace 前缀均据此分流

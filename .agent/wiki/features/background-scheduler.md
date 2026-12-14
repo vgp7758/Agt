@@ -293,6 +293,10 @@ Scheduler._schedules（真源）
 
 **教训**：`session.extra_state` 是 provider 覆盖式重建的领地——**引擎/工具直写必被下一次落盘抹掉**（同族案例：`_agent_meta` 丢失）；凡需随 session 持久化的运行时状态，一律走 `capture_runtime_state` 收集清单申报 + `restore_runtime_state` 标准恢复点恢复。
 
+### 补记：覆盖式重建的第二条豁免路——_EXTRA_STATE_KEEP 白名单（2026-12-14）
+
+**补记（2026-12-14）**：上述「一律走收集清单申报」之外还有第二条豁免路——`session._EXTRA_STATE_KEEP` 键白名单（src/session.py）。首个进白名单的直写键：`"favorites"`（轮收藏，见 [bubble-interaction · 收藏刷新即丢后记](../features/bubble-interaction.md#后记收藏刷新即丢provider-覆盖重建抹掉-favorites_extrastatekeep-补白名单2026-12-14用户实锤commit-86e2abb)）——`/api/favorite` 无下划线直写被覆盖重建抹掉，刷新即丢。新直写键二选一：进 `capture_runtime_state` 收集清单申报（可带 restore 恢复点），或进 `_EXTRA_STATE_KEEP` 白名单（无需恢复逻辑的最简豁免）。
+
 ### 后记二：session 切换残留——restore_state 追加语义改全量替换（2026-10-09，commit f168e4c，用户实锤）
 
 **触发（用户实锤）**：WebUI 下拉框切换 session 后，旧 session 的 schedule **还在跑**；新 session 里又建了同名任务——双份并存 + 到点消息串进新 session。

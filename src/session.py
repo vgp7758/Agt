@@ -5221,7 +5221,9 @@ class Session:
     #     被一次 save 冲掉 → 重启恢复人设退化成 agent_id → 续派被人设锁拒绝；
     #   · _pending_explores / _pending_approval / _pending_spec / constr_* 同类静默丢失。
     # 规则：下划线前缀 + _EXTRA_STATE_KEEP 直写键落盘时原样带过去，其余以 provider 输出为准。
-    _EXTRA_STATE_KEEP = ("constr_plan_id", "constr_start_idx")
+    _EXTRA_STATE_KEEP = ("constr_plan_id", "constr_start_idx", "favorites")   # favorites：web 收藏轮直写
+    # （2026-12-14 用户实锤「收藏轮刷新后丢失」——/api/favorite 无下划线直写，被下一次 autosave
+    # 的 provider 覆盖重建整体抹掉：收藏当轮看似成功、落盘即丢）
 
     def _capture_state(self):
         """落盘前从 Agent 收集附加运行时状态（plan/自主模式等）进 extra_state。

@@ -638,3 +638,20 @@ repo 级覆盖（上节）落地的是「**读侧自动**本地优先」；本�
 8. **MODELS 启动时快照：新增 provider 条目运行时不知道 → LLM 节点静默回退（recap_gen 三轮排障收官；0d852a0 起 warning、85a41fd 根因修复）**：长寿进程启动于条目加入 models.json **之前** → 运行时 `get_profile(新键)` KeyError → 工作流 LLM 节点 `_get_llm` 静默回退 `ctx.llm`（utility）——表象「工作流选了 X、llm_calls 却全是 utility + 回退链」。**判别口诀：llm_calls.jsonl 没有一条 X 的记录 = 请求从未发出 = 换模型发生在请求前（get_llm 层）；有 X 记录（400/429）才是 provider 侧问题**。修复两步：0d852a0 回退打 warning（一眼定位）；**85a41fd 根因修复——`get_profile` 入口惰性 mtime 重载**（`_maybe_reload_models`：stat 一次开销可忽略，mtime 变了自动 `reload_models()`；`_MODELS_RELOADING` 重入保护防 reload 内部 get_profile 递归）——手改 models.json 加条目后**运行中进程下次取 profile 自动可见，无需 /reload models**。与坑 5 同源不同症状——坑 5 是已有条目的**窗口值**不同步，本条是**整条目缺失**（子进程测试全通、运行时不通的谜底）。详见 [workflow-hooks · `_get_llm` 静默 fallback 与 MODELS 惰性重载](../architecture/workflow-hooks.md#_get_llm-静默-fallback-加日志与-models-惰性重载根因修复2026-08)
 9. **轮边界「每轮毕业」第三例：触发判定估算分子 fc=0 假想（commit 95f9a00 修复，用户报告「实测 381K<win 仍每轮毕业」）**：304bc16 已把判据改对（顶窗才触发），但入口估算仍硬编码 `_render_tiered_history(0)`（**假装零折叠渲染全部历史**）——对已折叠 session（fc=282）假想恒超线（856K vs 实际投影 320K），每轮 start_turn 进压力路径升档顺移，即使真实投影 336K 远低于 win=500K。修复：估算改用**实际生效折叠计划 `_planned_fold`** 渲染（fc=0 时两口径等价），验证 est 539,683 → 336,130 < 500K 零动作。**排障口诀补全（三案例）**：旁车 `win`/`fold_target` 值错=坑 5（窗口副本同步）；值对+判据错=坑 7（保留线当触发线）；**值对+判据对仍每轮毕业=本条（估算分子假想，升级 ≥ 修复版本）**。详见 [context-engine · 触发判定估算口径](../architecture/context-engine.md#触发判定估算口径fc0-假想--实际折叠计划2026-08-31commit-95f9a00用户报告)
 
+## 模型 profile 活体刷新：进程字典唯一真相，reload 后存量客户端就地生效（2026-12-16，用户裁定，v0.35.24）
+
+**问题（用户裁定 2026-12-16）**：`config.MODELS` 进程字典一直是唯一真相（`get_profile` 带 mtime 惰性重读），但 **LLMClient 构造时把 base_url/api_key 固化成副本**——设置页改模型信息后，已构造的客户端（主 `self.llm`、scenario_client 缓存、在跑的 sub-agent）看不到新值。`reload_models` 旧注释自证：「需重建实例」。
+
+**机制（src/llm_client.py，commit 24fe55d）**：
+- 进程级活体表 `_LIVE_CLIENTS`（弱引用集合 + `_LIVE_LOCK`）：auto-profile 客户端（`profile is None` 按卡名取档）构造后登记，GC 自动注销；显式 `profile=` 调用方（workflow/recap 自持生命周期）**不参与**；
+- `LLMClient.refresh_profile()`：重取 profile → 与 `_applied_profile` 快照对比，变了才 `_apply_profile`（重建底层 client）；每客户端独立 `_profile_lock`；
+- `config.reload_models()` 尾部调 `llm_client.refresh_live_clients()` 通知全体——**设置页保存 / `/reload models` / 磁盘 mtime 惰性检测**三条路径全覆盖。必须在 `_MODELS_MTIME` 更新之后调（否则刷新里的 `get_profile` 触发 `_maybe_reload_models` 递归，重入保护兜底）。
+
+**on_switch 触发边界（重要）**：仅 **vision / window**（指纹两元素）变化才触发 `on_switch` 走手动切换同款路径（invalidate_projection / 档位重定）；纯换 base_url/api_key 不打扰档位建档。
+
+**踩坑（施工轮自查抓到）**：`_auto_profile` 标记首版放在 `if profile is None:` 分支**之后**——那里 `None` 已被空 profile 兜底重赋成 dict，`profile is None` 恒 False 登记不上。必须**在 profile 解析前定格**。
+
+**验证**：`test/test_profile_live_refresh.py` 5/5（存量刷新 / 显式不参与 / 模型删除保留旧 profile 不抛 / on_switch 触发边界 / GC 注销）；邻域回归 profile_fp_share 20/20、cache_boundaries 44/44。
+
+**关联**：与「窗口值四入口同步」同族教训——固化副本型缓存的失效同步（[踩坑记录](#踩坑记录) 第 5 条，f57de5d）；models.json 惰性重载链见 [workflow-hooks · _get_llm 根因修复](../architecture/workflow-hooks.md)。
+

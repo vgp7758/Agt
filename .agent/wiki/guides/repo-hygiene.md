@@ -24,3 +24,8 @@
 
 - [wiki_auto_maintenance · commit_wiki（git_commit 节点）](../features/wiki-auto-maintenance.md) —— git_commit 的底层实现（`src/git_utils.py`）
 - [显式缓存断点 · Strata 上游 PR 草案要点](../architecture/explicit-cache-breakpoints.md)
+## 补记：.agent/main.yml 纳入版本管理（跟踪遗漏修复）+ 临时截图用完即删（2026-12-16，commit 35fd71f）
+
+**补记（2026-12-16，commit 35fd71f）**：`.agent/main.yml`（主 Agent 装配文件，与 `.agent/agents/*.yml` 同类）此前一直未被 git 跟踪，属 `.gitignore` 精确列文件纪律的遗漏项——已纳入版本管理。同轮清理 3 张 hub 布局验证临时截图（hub-dock-layout.png 等）——**验证用临时截图不入仓**，用完即删。
+
+

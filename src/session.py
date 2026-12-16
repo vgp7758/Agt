@@ -1287,7 +1287,27 @@ class Session:
                 cache[key] = conn
             except Exception:
                 cache[key] = False
-        return cache[key] or None
+        conn = cache[key]
+        # create=True 是【需求】不是【开关】（.106 实锤 2026-12-16）：连接缓存 first-wins——
+        # Session.load 的 _fill_reasoning_from_db 先以 create=False 开连接入缓存（读路径不该
+        # 建表），旧档库（如 .106 只有 render_chars 表）没有 step_rsn/turn_rsn 时，后续
+        # _rsn_put 命中缓存就永远不建表，写路径持续报「no such table: step_rsn」且缓存
+        # 永不修正。故已缓存连接若缺表（sqlite_master 探测）补建一次——幂等，表在时零开销。
+        if create and conn and not cache.get(key + ":tables"):
+            try:
+                _cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                    "AND name IN ('step_rsn','turn_rsn')")
+                _have = {r[0] for r in _cur.fetchall()}
+                if _have < {"step_rsn", "turn_rsn"}:
+                    conn.execute("CREATE TABLE IF NOT EXISTS step_rsn"
+                                 "(k TEXT PRIMARY KEY, reasoning TEXT, tail TEXT)")
+                    conn.execute("CREATE TABLE IF NOT EXISTS turn_rsn"
+                                 "(k TEXT PRIMARY KEY, reasoning TEXT, tail TEXT)")
+                    conn.commit()
+                cache[key + ":tables"] = True
+            except Exception:
+                pass   # 探测失败不阻塞：下次 create=True 再试
+        return conn or None
 
     def _rsn_prefix(self) -> str:
         """reasoning 表键前缀（= call_id 前缀；name 未就绪时可能为空）。"""

@@ -251,6 +251,28 @@ def main():
     check("buffer turn 保留内联原文", b_turn.get("answer_reasoning") == "缓冲期回答推理。"
           and "arsn" not in b_turn)
 
+
+    print("== 9. 旧档库缺表：create=False 缓存 first-wins 后写路径补建（.106 实锤 2026-12-16） ==")
+    import sqlite3 as _sq
+    ws_old = new_ws("oldrsn")
+    # 预置「旧档库」：只有 render_chars 表（2026-12-06 reasoning 入表之前的形态）
+    _c = _sq.connect(str(ws_old / "sessions" / "render_chars.db"))
+    _c.execute("CREATE TABLE render_chars(k TEXT PRIMARY KEY, n INTEGER, ts INTEGER)")
+    _c.commit(); _c.close()
+    so, _sd = make_session(ws_old, "olds")
+    so.start_turn("旧档轮")
+    # 模拟 Session.load 路径：先以 create=False 开连接入缓存（读路径不建表，first-wins）
+    _c_ro = so._rsn_db(create=False)
+    assert _c_ro is not None, "旧档库连接应可用"
+    # 写路径：create=True 命中无表缓存 → 应探测补建并写入成功（修复前：no such table）
+    _ok = Session._rsn_put(so._rsn_db(), "step_rsn", "olds-k1", "旧档推理。")
+    check("写路径补建表并写入成功", _ok)
+    _rows, _trows = db_rows(ws_old)
+    check("step_rsn 行可查", any(r[0] == "olds-k1" for r in _rows))
+    check("turn_rsn 表同步建成", _trows == [])
+    # 幂等：再走一次 create=True 不报错、不重建
+    _ok2 = Session._rsn_put(so._rsn_db(), "turn_rsn", "olds-t0", "旧档回答推理。")
+    check("补建幂等（二次写入正常）", _ok2)
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1
 

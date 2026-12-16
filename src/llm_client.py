@@ -14,6 +14,8 @@ import json
 import logging
 import re
 import time
+import threading
+import weakref
 import contextvars
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -607,6 +609,29 @@ def _adaptive_write_timeout(kwargs: dict, cfg_wt: float) -> float:
     return max(float(cfg_wt), 60.0, size / (32 * 1024))
 
 
+# ========== 进程级 LLMClient 活体表（用户裁定 2026-12-16） ==========
+# profile 的唯一真相 = config.MODELS 进程字典（get_profile 带 mtime 惰性重读）；LLMClient
+# 曾在构造时固化 base_url/api_key 副本——设置页改模型信息后，已构造的客户端（主 self.llm、
+# scenario_client 缓存、在跑的 sub-agent）看不到新值（reload_models 旧注释自证：「需重建实例」）。
+# 现 auto-profile 客户端在此登记（弱引用，GC 自动注销），config.reload_models() 尾部通知全体
+# refresh_profile()——agent 只持卡名 key，模型信息每次从字典取。显式 profile= 的调用方
+# （workflow/recap 等自持生命周期）不登记。
+_LIVE_CLIENTS: "weakref.WeakSet" = weakref.WeakSet()
+_LIVE_LOCK = threading.Lock()
+
+
+def refresh_live_clients():
+    """通知所有存活的 auto-profile LLMClient 重取 profile（config.reload_models() 尾部调用：
+    设置页保存 / /reload models / 磁盘变更惰性检测三条路径都经它）。单客户端异常互不影响。"""
+    with _LIVE_LOCK:
+        clients = list(_LIVE_CLIENTS)
+    for c in clients:
+        try:
+            c.refresh_profile()
+        except Exception:
+            pass
+
+
 class LLMClient:
     def __init__(
         self,
@@ -620,6 +645,10 @@ class LLMClient:
         fallback_chain: Optional[list] = None,
         fallback_policy: Optional[str] = None,
     ):
+        # auto-profile 模式标记（用户裁定 2026-12-16）：profile 按卡名从 config 字典取 →
+        # 登记进程级活体表，reload 后 refresh_profile 就地生效；显式 profile= 调用方自持
+        # 生命周期不参与。⚠️ 必须在 profile 被解析前定格（下面分支会把 None 重赋成 dict）。
+        _auto_profile = profile is None
         if profile is None:
             model_name = model_name or config.DEFAULT_MODEL
             # 无模型配置（首次安装）时不崩——给空 profile 兜底，推迟到真正发请求时报友好错误。
@@ -628,6 +657,7 @@ class LLMClient:
                 profile = config.get_profile(model_name)
             else:
                 profile = {}
+        self._auto_profile = _auto_profile
         self.model_name = model_name or config.DEFAULT_MODEL
         self._user_model = self.model_name   # 用户选的模型（/model 或默认），不受 fallback 影响
         self.enable_thinking = enable_thinking
@@ -729,6 +759,44 @@ class LLMClient:
         # 限流耗尽 token 后走"无回退链"直接抛（钩子工作流里 429 冒泡的根因）。
         self._rebuild_chain()
         self._apply_profile(profile)
+        # 活体登记（auto-profile only）：快照 + 锁 + 弱引用注册——config.reload_models()
+        # 经 refresh_live_clients() 通知全体重取 profile（设置页改 base_url/api_key 后
+        # 已构造的客户端立即生效，不再需要重建实例）。
+        self._applied_profile = dict(profile)
+        self._profile_lock = threading.Lock()
+        if self._auto_profile:
+            with _LIVE_LOCK:
+                _LIVE_CLIENTS.add(self)
+
+    def refresh_profile(self) -> bool:
+        """从进程级字典重取 profile（卡名 = key；用户裁定 2026-12-16）。仅 auto-profile
+        客户端（显式 profile= 的调用方自持生命周期）。变化 → _apply_profile（重建底层
+        client，token 轮换位归零）；【结构字段】（vision / max_effective_context_window——
+        模型指纹 vision|window 的两元素）变化 → 触发 on_switch，走与手动 switch_model
+        同一条档位建档 adopt-or-recalc / 旧形态 flush 路径。模型被删/改名 → 保留旧
+        profile（冻结副本仍可用，不抛）。返回 True = profile 实际变了。线程安全（每实例锁）。"""
+        if not getattr(self, "_auto_profile", False):
+            return False
+        with self._profile_lock:
+            try:
+                new = config.get_profile(self.model_name)
+            except Exception:
+                return False   # 模型已删/配置不可读：保留旧 profile
+            if new == getattr(self, "_applied_profile", None):
+                return False
+            _prev = {"model_name": self.model_name,
+                     "vision_supported": bool(getattr(self, "vision_supported", False))}
+            _prev_window = getattr(self, "max_effective_context_window", None)
+            self._apply_profile(new)
+            self._applied_profile = dict(new)
+        _struct = (bool(getattr(self, "vision_supported", False)) != _prev["vision_supported"]
+                   or getattr(self, "max_effective_context_window", None) != _prev_window)
+        if _struct and self.on_switch:
+            try:
+                self.on_switch(self.model_name, False, _prev)
+            except Exception as e:
+                _LOG.warning("refresh_profile on_switch 钩子失败（忽略，不影响刷新）：%s", e)
+        return True
 
     def _apply_profile(self, profile: dict):
         """按 profile 配置 base_url/api_key/model/thinking，并重建底层 client。

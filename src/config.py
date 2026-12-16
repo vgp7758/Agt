@@ -155,6 +155,16 @@ def reload_models():
     # 记录本次加载的 mtime——get_profile 的惰性检查据此判断磁盘是否又变了
     global _MODELS_MTIME
     _MODELS_MTIME = _AGT_MODELS.stat().st_mtime if _AGT_MODELS.exists() else 0.0
+    # 进程级活体客户端就地刷新（用户裁定 2026-12-16）：LLMClient 曾在构造时固化 profile
+    # 副本——设置页保存 / /reload models / 磁盘变更惰性检测后，已构造的客户端（主 self.llm、
+    # scenario 缓存、在跑的 sub-agent）看不到新 base_url/api_key。活体表弱引用不泄漏；
+    # 单客户端刷新异常自保（refresh_live_clients 内逐个 try）。必须在 _MODELS_MTIME 更新后
+    # （否则刷新里的 get_profile 触发 _maybe_reload_models 递归——重入保护也兜着）。
+    try:
+        import llm_client as _lc
+        _lc.refresh_live_clients()
+    except Exception:
+        pass
 
 
 # === 加载模型 ===

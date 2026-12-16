@@ -927,6 +927,28 @@ decide 强制重算 / _chat_msgs 顺序）。
 - 回填 miss 容忍是设计预期，不是故障
 - 引擎层改动，`/restart` 生效；相关文件 `src/session.py`、`tools/backfill_reasoning_db.py`、`test/test_reasoning_db.py`
 
+## 后记：旧档缺表补建——first-wins 缓存吞掉 create=True 建表分支（2026-12-16，.106 实锤，commit be0d1f3）
+
+**现象**：.106 机器旧存档会话日志持续报 `reasoning 入表失败（step_rsn/b-723）：no such table: step_rsn`，直到重启不愈。
+
+**根因（比「缺建表逻辑」更深一层）**：`_rsn_db` 本有 `CREATE TABLE IF NOT EXISTS step_rsn/turn_rsn` 建表分支，但只在**首次开连接且 `create=True`** 时执行；而连接缓存是 **first-wins**：
+
+1. `Session.load` 回填路径 `_fill_reasoning_from_db` **先**以 `create=False` 开连接入缓存（读路径不建表，语义本身没错）；
+2. 旧档 `render_chars.db` 只有 `render_chars` 表（2026-12-06 入表之前的形态），无 `step_rsn`/`turn_rsn`；
+3. 之后写路径 `_rsn_put` 调 `_rsn_db()`（`create=True`）**命中无表缓存直接返回**——建表分支永远走不到，缓存也永不修正；
+4. 每次写入报 no such table，报到重启为止。
+
+**修复**：把 `create=True` 语义从**开关**改为**需求**——已缓存连接若缺表（`sqlite_master` 探测 `step_rsn`/`turn_rsn`，一次），补建之：幂等 `IF NOT EXISTS`，表齐全时只多一次轻量探测；补建后记 `key+":tables"` 旗标防重复探测。
+
+**验证**：
+- `test_reasoning_db.py` 新增第 9 节精确复现 .106 场景（旧档库 → `create=False` 缓存 → 写路径补建 + 幂等），**29/29 过**；
+- 邻域回归：`test_toollog_db` 42/42、`test_history_reasoning_condense` 16/16；
+- 施工插曲：首版探测写了 `conn.fetchall()`——`sqlite3.Connection` 无 `fetchall`（须先取 cursor），AttributeError 被 `except: pass` 吞掉致补建静默失效，测试当场抓出修正。又是「静默吞」老熟人。
+
+**生效与补救**：修复只影响**新写入**；已丢的入表失败条目 reasoning 仍在 events 原文（数据未丢），可跑 `tools/backfill_reasoning_db.py` 补录或不管（读路径有内联兜底）。升级：`pip install -U agt-agent` 或 git pull 后重启实例。
+
+**关联**：[reasoning 入表章节](#reasoning-入表-render_charsdb) · [toollog 同款库](../features/toollog.md) · 相关文件 `src/session.py`（`_rsn_db`/`_rsn_put`）、`test/test_reasoning_db.py`
+
 ## 后记：reasoning/toollog 惰性查表——内存驻留瘦身，aa 实测 rss 454→206MB（2026-12-09，commit cb88d49，施工牌 p_47ca9aa8）
 
 入表两连（reasoning `2113295` / toollog `9954695`）解决了**冷读耗时**，但 load 后全量回填/预载又把整库读进**内存驻留**——aa 2608 轮会话 load 后 rss 454MB（reasoning 驻留 30.6M 字符 + toollog 29512 条/74.3M 字符）。本步把「load 即全量」改成「**近期轮全文、历史轮只存 tail 标记、按需查表展开**」。

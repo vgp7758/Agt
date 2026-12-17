@@ -441,6 +441,18 @@ def restore_snapshot(agent, sha, git_policy="block", soft=False):
     return agent.session.restore_to_snapshot(sha)
 
 
+def rewind_session_only(agent, count: int):
+    """仅回溯会话（2026-12-17 用户提案：enable_snapshots=false 时 /rewind 的降级形态）——
+    截断最近 count 轮对话（落盘重写与常规回溯同链路），不动工作区文件、不动 git。
+    返回被截那轮的 user_message；无轮可截返回 None。"""
+    turns = agent.session.turns
+    n = len(turns)
+    if n == 0:
+        return None
+    count = max(1, min(count, n))
+    return agent.session.restore_to_turn_index(n - count)
+
+
 def _install_signal_handlers(agent, work_q):
     """注册信号兜底：收到 SIGTERM/SIGHUP/SIGBREAK（kill / 关终端）时，让正在跑的
     agent.run 中断 + work_q 喂 None，把异常退出也导流到 finally，从而清理 start_service

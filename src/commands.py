@@ -1531,10 +1531,10 @@ def _cmd_rewind(ctx: CommandContext, args):
     """/rewind [count] [--soft] [--git reset] —— 回溯到 count 个 turn 之前，count 默认 1。
     默认：撤销对话 + 工作区文件改动（依赖每轮自动打的工作区快照，回到指定轮【发送前】状态）。
     -soft：只回滚会话，不回滚仓库——该轮产生的代码/文件改动全部保留（对话截断，仓库/HEAD 不动）。"""
-    from chat import restore_snapshot
-    if ctx.agent.snapshot_manager is None:
-        print("（快照未启用，无法回溯）")
-        return
+    from chat import restore_snapshot, rewind_session_only
+    # 快照未启用不再直接拒绝（2026-12-17 用户提案）：降级为仅回溯会话（截断对话，
+    # 不动文件/git）——下方 sha 缺失分支统一走该降级。
+    _snap_off = getattr(ctx.agent, "snapshot_manager", None) is None
     turns = ctx.session.turns
     if not turns:
         print("（暂无对话轮，无可回溯）")
@@ -1553,15 +1553,20 @@ def _cmd_rewind(ctx: CommandContext, args):
         count = n
     target = turns[n - count]               # 倒数第 count 轮 = 撤销起点
     sha = getattr(target, "snapshot_sha", "") or ""
-    if not sha:
-        _hint = ""
-        try:
-            from config import load_enable_snapshots
-            if not load_enable_snapshots():
-                _hint = "（回溯快照已在设置中关闭：enable_snapshots=false）"
-        except Exception:
-            pass
-        print(f"❌ 倒数第 {count} 轮没有快照点，无法回溯{_hint}")
+    # manager 未装配（快照关闭/未启用）→ 等同无快照点：即使该轮带历史 sha 也无法恢复
+    # 工作区，统一走仅回溯会话降级（用户提案 2026-12-17）
+    if not sha or getattr(ctx.agent, "snapshot_manager", None) is None:
+        # 降级：仅回溯会话（用户提案 2026-12-17）。触发场景：enable_snapshots=false /
+        # 快照未装配 / 该轮恰好没打快照（如 /clean 后的新轮之前）。
+        if soft:
+            print(f"⚠️ 倒数第 {count} 轮没有快照点——soft 本就只回滚会话，直接按轮截断")
+        tmsg = rewind_session_only(ctx.agent, count)
+        if tmsg is None:
+            print(f"❌ 回溯未生效（倒数第 {count} 轮不在会话内）")
+            return
+        remain = len(ctx.session.turns)
+        print(f"✅ 已仅回溯会话（截掉最近 {count} 轮对话，工作区文件/仓库不动），剩余 {remain} 轮")
+        print(f"   被截轮：「{tmsg[:60]}」" + ("（快照未启用：enable_snapshots=false）" if _snap_off else ""))
         return
     try:
         restore_snapshot(ctx.agent, sha, git_policy=git_policy, soft=soft)

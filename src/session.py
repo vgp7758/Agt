@@ -1707,18 +1707,29 @@ class Session:
         返回那轮的用户消息（供 UI 提示）；找不到返回 None。"""
         for i, t in enumerate(self.turns):
             if t.snapshot_sha == sha:
-                target_msg = t.user_message
-                self.turns = self.turns[:i]
-                # 截断后增量过滤（回滚 2026-09-30：保结构——recalc 会丢末端密集边界引发折叠螺旋）
-                self._tier_boundaries = [b for b in self._tier_boundaries if b < i]
-                self._frozen_renders.clear()
-                self._current = None
-                self._rewrite_persistence(i)   # 重写 events/toollog 文件（含 restore 标记）
-                self._plan_fold()              # turns 变短：重算折叠计划（可能回退——折多了浪费）
-                self._refresh_summary_cache()
-                self._autosave()  # 回溯后也落盘（写 metadata json）
-                return target_msg
+                return self._truncate_to(i, t.user_message)
         return None
+
+    def restore_to_turn_index(self, i: int) -> Optional[str]:
+        """按轮号回溯（2026-12-17 用户提案：enable_snapshots=false 时 /rewind 降级为
+        仅回溯会话——无快照点可查，按「倒数第 N 轮」直接截断）。与 restore_to_snapshot
+        共用 _truncate_to（落盘重写/折叠重算/落盘全同）。越界返回 None。"""
+        if not (0 <= i < len(self.turns)):
+            return None
+        return self._truncate_to(i, self.turns[i].user_message)
+
+    def _truncate_to(self, i: int, target_msg: str) -> str:
+        """截断 turns[:i] + 全套持久化/投影收尾（restore_to_snapshot / restore_to_turn_index 共用）。"""
+        self.turns = self.turns[:i]
+        # 截断后增量过滤（回滚 2026-09-30：保结构——recalc 会丢末端密集边界引发折叠螺旋）
+        self._tier_boundaries = [b for b in self._tier_boundaries if b < i]
+        self._frozen_renders.clear()
+        self._current = None
+        self._rewrite_persistence(i)   # 重写 events/toollog 文件（含 restore 标记）
+        self._plan_fold()              # turns 变短：重算折叠计划（可能回退——折多了浪费）
+        self._refresh_summary_cache()
+        self._autosave()  # 回溯后也落盘（写 metadata json）
+        return target_msg
 
     def _rewrite_persistence(self, keep: int):
         """rewind 后以 self.turns[:keep] 为真相重写 events/toollog 落盘文件（原子写）。

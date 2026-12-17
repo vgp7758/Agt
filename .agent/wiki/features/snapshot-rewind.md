@@ -16,7 +16,7 @@
 
 - **配置**：主源 = repo 级 `.agent/snapshots_state.json`（2026-10 起，见下节后记）；settings.json `"enable_snapshots": false` 降为**旧位置兼容源**（老配置不丢，新写侧会顺手清掉）；或 `/config enable_snapshots false`；WebUI 设置弹窗「其它」页签「回溯快照」复选框（原「模型」页签控件已移除）
 - **读盘时机**：config.py `load_enable_snapshots()` **每轮读盘**——改完下一轮生效，免重启
-- **关闭后**：跳过 `snapshot()` 调用（checkpoint 事件不再发出，前端计数不受干扰）；`/rewind` 被现有校验拦截且提示明确化：`❌ 倒数第 N 轮没有快照点，无法回溯（回溯快照已在设置中关闭：enable_snapshots=false）`；**已有历史快照保留**不删（想彻底清理用 [`/clean`](#clean-清空快照仓库从-0-开始2026-10-14用户提案)——清空快照仓库从 0 开始，见下文专节）
+- **关闭后**：跳过 `snapshot()` 调用（checkpoint 事件不再发出，前端计数不受干扰）；`/rewind` **降级为仅回溯会话**（截断对话、不动文件/git，见下文专节「快照关闭降级」，2026-12-17 起；此前是拒绝并提示 `❌ 倒数第 N 轮没有快照点，无法回溯（回溯快照已在设置中关闭：enable_snapshots=false）`）；**已有历史快照保留**不删（想彻底清理用 [`/clean`](#clean-清空快照仓库从-0-开始2026-10-14用户提案)——清空快照仓库从 0 开始，见下文专节）
 - **默认**：True（未配置 / 非法值 / 读盘异常都回落开启）
 
 **验证**：隔离 AGT_HOME 四态——默认 True / false / 字符串 "false" / 删键恢复 True。
@@ -156,6 +156,24 @@ soft 模式跳过三件事：
 ## 验证（隔离环境真 Session 三场景，2026-10-11）
 
 ① soft 回溯 → 对话截到目标轮 + 工作区产物文件保留 + `snapshot_manager.restore` 零调用 + `_fs_snap` 置空；② 常规对照 → restore 照常调用、文件恢复执行（撤产物）；③ 互斥提示 → `/rewind -soft --git reset` 提示「已按 soft 执行」。
+
+## 快照关闭降级：/rewind 仅回溯会话——enable_snapshots=false 不再拒绝（2026-12-17，用户提案，commit a30ac34）
+
+**用户提案（2026-12-17）**：`enable_snapshots=false` 时 `/rewind` 直接拒绝「没有快照点」——调整为**降级为仅回溯会话**：截断最近 N 轮对话，不动工作区文件、不动 git。
+
+**实现（三处）**：
+
+| 文件 | 改动 |
+|---|---|
+| src/session.py | `restore_to_snapshot` 主体抽成 `_truncate_to(i, msg)`；新增 `restore_to_turn_index(i)` 按轮号截断——与 sha 路径**共用同一实现**（events/toollog 落盘重写 + restore 标记 + 折叠重算），持久化语义零分叉 |
+| src/chat.py | 新增 `rewind_session_only(agent, count)`——count 钳制 [1, n]，无轮可截返回 None |
+| src/commands.py | `_cmd_rewind`：**sha 缺失 或 manager 未装配**（`getattr(agent, "snapshot_manager", None) is None`）→ 走降级；sha 非空且 manager 在 → 原快照路径不变。顺带修边界：**有历史 sha 但 manager 未装**时原路径会 AttributeError/静默不生效，现在也统一走降级 |
+
+输出示例：`✅ 已仅回溯会话（截掉最近 1 轮对话，工作区文件/仓库不动），剩余 2 轮`。
+
+**触发场景**统一：enable_snapshots=false / 快照未装配 / 该轮恰好没打快照（如 /clean 后的新轮之前）/ sha 非空但 manager 缺失。
+
+**验证**（L3 八项全过）：sha 回溯回归 / 按轮截断 / 越界 None / `rewind_session_only` / **事件重放不复活被截轮**（落盘重写正确性）/ CLI 降级输出 / 有 sha 但 manager 未装走降级 / count 越界钳制。`test_rewind_git_conflict` ALL PASS。快照开启时原有行为（文件回滚 + 撞车检测 + `-soft`/`--git reset`）完全不变。**生效**：`/restart` 后生效。
 
 ## git init 挂死修复：快照链路唯一无 timeout 的 git 调用补上兜底（2026-09-16，commit d39c033）
 

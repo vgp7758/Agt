@@ -949,3 +949,7 @@ provider 403（flatkey 欠费）
 - [v0.18.2 发布记录](../releases/v0.18.2.md)：气泡折叠为该版交付项之一
 - [WebUI 过程区折叠](trace-fold.md)：trace 内思考/工具/钩子三级降噪（共享 toggleFold 基建，与气泡折叠两套机制）
 
+## verbose 门控：/verbose off 时过程类事件不渲染（2026-12-18，commit 65634dd）
+
+全局 `_verbose` 标志（默认 true）：off 时 tool_call/parallel/tool_result/tool_progress/thinking/tool_stream 全跳过、step 简化为「— 第 N 步 —」进度行（不带 token/模型）；历史渲染补发随当前开关。sub-agent 快捷按钮不受门控。开关经 `_emit({"type":"verbose"})` 广播，命令与状态见 [/verbose](verbose-command.md)。
+

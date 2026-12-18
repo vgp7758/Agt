@@ -1944,6 +1944,29 @@ def _cmd_hold(ctx: CommandContext, args):
         print("用法：/hold on [分钟] | /hold off（当前 " + ("⏸ 挂起中" if getattr(agent, '_hold', False) else "▶ 运行中") + "）")
 
 
+def _cmd_verbose(ctx: CommandContext, args):
+    """/verbose on|off —— 前端过程渲染开关（用户提案 2026-12-18）。
+    off：工具调用过程不渲染（tool_call/result/progress/thinking/stream 全跳过），
+    只显示「第 N 步」进度行；on：恢复完整渲染。内存态（重启复位 on，与 /hook 同语义）；
+    切换经 _emit 广播全部页面（CLI 模式 print）。"""
+    agent = ctx.agent
+    sub = " ".join(str(x) for x in (args or [])).strip().lower()
+    cur = bool(getattr(agent, "verbose", True))
+    if sub in ("on", "1", "true", ""):
+        on = sub in ("on", "1", "true") if sub else not cur   # 无参 = 切换
+    elif sub in ("off", "0", "false"):
+        on = False
+    else:
+        print(f"用法：/verbose on|off（当前 {'on' if cur else 'off'}；无参数=切换）")
+        return
+    agent.verbose = on
+    try:
+        agent._emit({"type": "verbose", "on": on})
+    except Exception:
+        pass
+    print(f"🔍 verbose={'on（完整过程渲染）' if on else 'off（只显示第 N 步进度）'}")
+
+
 def _cmd_pending(ctx: CommandContext, args):
     """排队一条用户消息：不打断当前轮（不插话），当前任务结束后才生效（用户提案 2026-11-06；
     2026-11-27 加 mode 参数——按需逐条或合并，用户裁定）。
@@ -2854,6 +2877,13 @@ def build_default_registry() -> CommandRegistry:
         "  WebUI 控件栏也有 ⏸ 按钮快捷控制（/api/hold）\n"
         "  与 /continue 的区别：/hold 暂【进行中】的轮（阻塞在轮内，不中断）；\n"
         "  /continue 续跑【已中断】的轮（轮已结束无 answer）——两者不可互换")
+    reg.register("verbose", _cmd_verbose,
+        "[on|off]  前端过程渲染开关（off=工具调用过程不渲染，只显示第 N 步进度；内存态）",
+        "/verbose off      🔇 关闭过程渲染：tool_call/result/progress/thinking/stream 全跳过，"
+        "只显示「— 第 N 步 —」进度行\n"
+        "/verbose on       🔊 恢复完整渲染\n"
+        "/verbose          切换\n"
+        "  内存态（重启复位 on，与 /hook 同语义）；切换广播全部页面；历史轮渲染随当前开关")
     reg.register("continue", _cmd_continue,
         "[分钟]  继续被中断的轮（断点续跑，不新增消息）；带分钟数=延时执行",
         "/continue          立刻继续（等同 WebUI 中断轮的「继续」按钮）\n"

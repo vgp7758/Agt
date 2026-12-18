@@ -377,6 +377,10 @@ class Agent:
         self._declared_fallback = None     # react 主调用的回退链（用户裁定 2026-09-15）：.yml 声明了才有，
                                            # 未声明 = None = 无回退（不继承全局 settings 链——那条只给非 react 调用）
         self.model_name = model_name or config.DEFAULT_MODEL
+        # /verbose 开关（用户提案 2026-12-18）：复用构造参数 verbose（L371 已赋值）——
+        # off 时前端不渲染工具调用过程（tool_call/result/progress/thinking/stream），
+        # 只显示「第 N 步」进度；CLI 事件打印同受此开关控制（_emit L611 既有语义）。
+        # 内存态（重启复位 on，与 /hook 同语义）；切换经 _emit({"type":"verbose"}) 广播全部页面。
 
         self.llm = LLMClient(model_name=self.model_name,
                              temperature=temperature, enable_thinking=enable_thinking)

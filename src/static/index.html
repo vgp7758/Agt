@@ -715,6 +715,7 @@ const queueCount = document.getElementById('queueCount');
 
 let busy = false;
 var myTarget = '_main_';           // 本客户端正在交互的 agent_id（connectWS 从 sessionStorage 恢复；各页签独立）
+let _verbose = true;               // /verbose 开关（2026-12-18 用户提案）：off 时工具调用过程不渲染，只显示「第 N 步」进度
 var _pendingLocalEcho = [];        // 本端乐观渲染的 user 文本（send() 记录；user 事件到达时对账移除——防双气泡，多端同步）
 let curTurn = null;
 const attachments = []; // data URL 数组
@@ -1551,7 +1552,7 @@ function renderHistTurn(t, box, isLast){
   box.appendChild(row);
   // 临时借用全局渲染函数：把 curTurn 指向本行
   const prev=curTurn; curTurn={traceBox, answerEl:ans, det};
-  (t.steps||[]).forEach(s=>{
+  if(_verbose)(t.steps||[]).forEach(s=>{   // verbose off：历史轮不渲染过程明细（与实时同语义；切回 on 后刷新/重绘即恢复）
     _curThinkFold = null;   // 每步新思考段（防上一步 reasoning 拼进同组）
     if(s.reasoning) renderThinking(s.reasoning, '💭 思考');
     (s.tool_calls||[]).forEach(tc=>{
@@ -3545,7 +3546,7 @@ function onWSMessage(ev){
         addTrace('step', `[${m.agent_id}] — 进行中的轮（已完成 ${m.steps.length} 步）—`);
       else
         addTrace('step', `— 进行中的轮（已完成 ${m.steps.length} 步）—`);
-      (m.steps || []).forEach(s => {
+      if(_verbose)(m.steps || []).forEach(s => {   // verbose off：不渲染过程明细（保留上方「已完成 N 步」进度行）
         _curThinkFold = null;   // 每步新思考组
         if(s.reasoning) renderThinking(s.reasoning, '💭 思考');
         (s.tool_calls || []).forEach(tc => {
@@ -3599,16 +3600,32 @@ function onWSMessage(ev){
       break;
     }
     case 'error': addRow('err', m.text); setBusy(false); break;
-    case 'step': _curThinkFold = null; _hookEpoch++; addTrace('step', (m.agent_id&&m.agent_id!=='_main_'?`[${m.agent_id}] `:'')+`— 第 ${m.n} 步 · 累计 ${fmtTokens(m.tokens)} token${m.model?` · by ${m.model}`:''} —`); break;
+    case 'step': _curThinkFold = null; _hookEpoch++;
+      // verbose off：只显示「第 N 步」进度行（用户提案 2026-12-18）；on：完整（步号+token+模型）
+      if(_verbose) addTrace('step', (m.agent_id&&m.agent_id!=='_main_'?`[${m.agent_id}] `:'')+`— 第 ${m.n} 步 · 累计 ${fmtTokens(m.tokens)} token${m.model?` · by ${m.model}`:''} —`);
+      else addTrace('step', (m.agent_id&&m.agent_id!=='_main_'?`[${m.agent_id}] `:'')+`— 第 ${m.n} 步 —`);
+      break;
     case 'thinking':
       // 流式思考分块 → 累积进当前思考折叠组（默认收起，点开全文；新一步/工具调用时自动分组）
-      renderThinking((m.agent_id&&m.agent_id!=='_main_'?`[${m.agent_id}] `:'')+m.text,
-                     '💭 '+(m.agent_id&&m.agent_id!=='_main_'?m.agent_id+' ':'')+'思考');
+      if(_verbose)
+        renderThinking((m.agent_id&&m.agent_id!=='_main_'?`[${m.agent_id}] `:'')+m.text,
+                       '💭 '+(m.agent_id&&m.agent_id!=='_main_'?m.agent_id+' ':'')+'思考');
       break;
-    case 'parallel': _inParallel = true; _parLeft = m.count; addTrace('tool', `⚡ 并行 ${m.count} 个工具`); break;
-    case 'tool_call': clearToolProgress(); _curThinkFold = null; renderToolCall(m.name, m.arguments); break;
+    case 'verbose':
+      // /verbose on|off 广播（2026-12-18 用户提案）：off 时过程类事件（tool_call/result/
+      // progress/stream/thinking/parallel）全跳过，step 简化为「第 N 步」进度行
+      _verbose = !!m.on;
+      pushLogEntry('info', _verbose ? '🔊 verbose=on——恢复完整过程渲染' : '🔇 verbose=off——过程不渲染，只显示第 N 步进度');
+      break;
+    case 'parallel': _inParallel = true; _parLeft = m.count;
+      if(_verbose) addTrace('tool', `⚡ 并行 ${m.count} 个工具`);
+      break;
+    case 'tool_call': clearToolProgress(); _curThinkFold = null;
+      if(_verbose) renderToolCall(m.name, m.arguments);   // verbose off：不渲染调用卡片
+      break;
     case 'tool_stream':
       // 流式输出：优先追加进当前折叠组的 body（折叠着也在累积），否则追加到 trace 的最后一个 stream 行
+      if(!_verbose) break;   // verbose off：不渲染流式输出
       if(!curTurn) newTurn();
       {
         const cont = (_curToolFold && _curToolFold.body && _curToolFold.body.isConnected) ? _curToolFold.body : curTurn.traceBox;
@@ -3622,18 +3639,21 @@ function onWSMessage(ev){
       }
       break;
     case 'tool_progress':
-      renderToolProgress(m.name, m.elapsed, m.lines);
+      if(_verbose) renderToolProgress(m.name, m.elapsed, m.lines);
       break;
     case 'tool_result':
       clearToolProgress(); _inParallel = false;
-      // 真实 diff 到达（用户提案 2026-09-02）：有变更的工具调用不可折叠——已折叠的当前组立即展开 + 标注
-      if(m.changed && m.changed.length && _curToolFold && _curToolFold.head && _curToolFold.head.isConnected){
-        _curToolFold.body.style.display='block';
-        _curToolFold.head.innerHTML = '▾ ' + esc(_curToolFold.head.textContent.slice(2))
-          + ` <span style="color:#d97706;font-size:11px">📝 ${m.changed.length} 文件变更</span>`;
+      if(m.name==='agent_prompt') collectSubagent(m.name, m.result);   // ▸ sub-agent 快捷按钮（功能入口，不受 verbose 门控）
+      if(_verbose){
+        // 真实 diff 到达（用户提案 2026-09-02）：有变更的工具调用不可折叠——已折叠的当前组立即展开 + 标注
+        if(m.changed && m.changed.length && _curToolFold && _curToolFold.head && _curToolFold.head.isConnected){
+          _curToolFold.body.style.display='block';
+          _curToolFold.head.innerHTML = '▾ ' + esc(_curToolFold.head.textContent.slice(2))
+            + ` <span style="color:#d97706;font-size:11px">📝 ${m.changed.length} 文件变更</span>`;
+        }
+        appendToolResult(m.result);
       }
-      if(m.name==='agent_prompt') collectSubagent(m.name, m.result);   // ▸ sub-agent 快捷按钮（实时轮：answer 到达前收集完）
-      appendToolResult(m.result); break;
+      break;
     case 'llm_log':
       // LLM 运行日志（回退/限流/截断/空响应/链耗尽等——此前只进 log 文件，用户看不到）
       // scene=发起场景（react·_main_ / hook:before_turn·wiki_auto_query·_main_ 等），行尾小括号显示

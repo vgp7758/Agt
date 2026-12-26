@@ -20,7 +20,8 @@ ok = lambda name, cond: print(("✓" if cond else "✗ FAIL"), name) or (cond or
 
 # ── 1) is_global_seed_workflow 判别 ──
 ok("5 个标记文件判 global", all(asset_sync.is_global_seed_workflow(BUNDLED / n) for n in GLOBALS))
-ok("未标记判 repo 类", not asset_sync.is_global_seed_workflow(BUNDLED / "py_auto_diag.xml"))
+# py_auto_diag 2026-11-25 起也标 seed_scope="global"（存量断言过时，换 reload_hot 测未标记类）
+ok("未标记判 repo 类", not asset_sync.is_global_seed_workflow(BUNDLED / "reload_hot.xml"))
 
 # ── 2) 全新 workspace 播种：全局类只进全局层 ──
 ws1 = TMP / "ws1"
@@ -29,7 +30,7 @@ repo_wfs = {p.name for p in (ws1 / ".agent" / "workflows").glob("*.xml")}
 glob_wfs = {p.name for p in (FAKE_AGT / "workflows").glob("*.xml")}
 ok("repo 层无全局类", not (repo_wfs & GLOBALS))
 ok("全局层有 5 个", GLOBALS <= glob_wfs)
-ok("repo 层有非全局类（py_auto_diag 等）", "py_auto_diag.xml" in repo_wfs)
+ok("repo 层有非全局类（reload_hot 等）", "reload_hot.xml" in repo_wfs)
 st = json.loads((ws1 / ".agent" / "seed_state.json").read_text(encoding="utf-8"))
 ok("基线记录含全局类", any(k == "workflow/recap_gen.xml" for k in st))
 

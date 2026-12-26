@@ -53,16 +53,20 @@ def _set_armed(flag: bool) -> None:
 def _audit(cmd: str, line: str, result: str) -> None:
     """每命令一行审计日志（run_command 唯一入口，seq 子命令逐条记账）。
 
-    脱敏：clip_w/type 的命令原文（含文本）与 seq 原文（含子命令）不记；
+    脱敏：clip_w/type 的命令原文（含文本）、seq 原文（含子命令）与 seq 回执
+    （含子命令结果，可能夹带 clip_r 的剪贴板内容）不记——子命令逐条记账且各自脱敏；
     clip_r 的回执（剪贴板内容）不记——剪切板可能含密码。日志失败绝不炸命令执行。"""
     try:
         if cmd in ("clip_w", "type"):
             c = line.split(" ", 1)[0] + " [内容已脱敏]"
+            r = str(result)
         elif cmd == "seq":
             c = "seq [子命令见下条·内容已脱敏]"
+            r = ("[批量有失败·子项见下条]" if str(result).startswith("⚠️")
+                 else "[批量完成·子项见下条]")
         else:
             c = line
-        r = "[已读剪切板·内容脱敏]" if cmd == "clip_r" else str(result)
+            r = "[已读剪切板·内容脱敏]" if cmd == "clip_r" else str(result)
         flat = lambda s: re.sub(r"\s+", " ", s).strip()[:260]
         entry = f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {flat(c)} | {flat(r)}\n"
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)

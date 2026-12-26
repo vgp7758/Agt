@@ -16,7 +16,8 @@ repo 的副本（.agent/workflows/ 等）仍是旧的——播种只在目标不
 hash 相等自动补记（迁移旧安装）。
 
 工具脚本（tools_builtin）与节点插件（nodes_builtin）直接从随包 assets 目录扫描
-（不播种副本），pip 升级即新版——不在本模块管辖内。
+（不播种副本），pip 升级即新版——不在本模块管辖内。技能包（src/assets/skills/）
+2026-12-27 起纳入本模块管辖（此前只首装不更新）。
 
 更新即生效：工作流每轮重扫、声明每次 agent_prompt 读、persona md 每轮投影读——
 更新后无需 /restart（reload_hot 钩子对 .agent/ 下文件的语义一致）。
@@ -82,13 +83,19 @@ def _seed_dst(kind: str, sp: Path, dst_dir: Path) -> Path:
 
 def _seed_dirs(pkg_root: Path, workspace: Path = None) -> list[tuple[str, Path, Path]]:
     """[(类别, 随包源目录, 本地目标目录)]——随包没有的类别自动缺席（老版本 pip 包）。
-    本地目录随 workspace 参数走（默认全局 WORKSPACE）。"""
+    本地目录随 workspace 参数走（默认全局 WORKSPACE）。
+
+    技能类（2026-12-27 补：用户实锤 /update-assets 漏管技能）：随包 src/assets/skills/
+    ↔ .agent/skills/。基线键 skill/<名>/<rel> 与 seed_default_skills 首播写键同构
+    ——首次播种的技能从此可判 seed_newer 自动更新（此前技能只在 SKILL.md 缺失时
+    整包首装、已存在永不更新，/update-assets 对它视而不见）。"""
     workspace = workspace or WORKSPACE
     out = []
     wf = (pkg_root / "workflows", workspace / ".agent" / "workflows")
     ag = (pkg_root / "agents", workspace / ".agent" / "agents")
     pl = (pkg_root / "assets" / "plugins", workspace / ".agent" / "plugins")
-    for kind, (src, dst) in (("workflow", wf), ("agent", ag), ("plugin", pl)):
+    sk = (pkg_root / "assets" / "skills", workspace / ".agent" / "skills")
+    for kind, (src, dst) in (("workflow", wf), ("agent", ag), ("plugin", pl), ("skill", sk)):
         if src.is_dir():
             out.append((kind, src, dst))
     return out
@@ -107,11 +114,30 @@ def diff_seed_assets(workspace: Path = None, pkg_root: Path = None) -> tuple[lis
 
     for kind, src_dir, dst_dir in _seed_dirs(pkg_root, workspace):
         # 播种面 = 随包全部文件（排除 __pycache__ 与 meta）；插件类额外收 .py/.js
-        # （backend.py/frontend.js 是插件本体——2026-10-15 插件播种纳管）
-        _exts = (".yml", ".py", ".js") if kind == "plugin" else (".xml", ".yml", ".md", ".json")
-        seeds = sorted(p for p in src_dir.rglob("*")
-                       if p.is_file() and p.suffix in _exts
-                       and "__pycache__" not in p.parts and not p.name.endswith(".meta"))
+        # （backend.py/frontend.js 是插件本体——2026-10-15 插件播种纳管）；
+        # 技能类全收（含 .py 服务/命令脚本等技能包本体，只排除 __pycache__/.pyc/.meta）
+        if kind == "plugin":
+            _exts = (".yml", ".py", ".js")
+            _skip = (("__pycache__",), (".meta",))
+        elif kind == "skill":
+            _exts = None
+            _skip = (("__pycache__",), (".meta",))
+        else:
+            _exts = (".xml", ".yml", ".md", ".json")
+            _skip = (("__pycache__",), (".meta",))
+
+        def _want(p: Path) -> bool:
+            if not p.is_file():
+                return False
+            if _exts is not None and p.suffix not in _exts:
+                return False
+            if "__pycache__" in p.parts:
+                return False
+            if p.name.endswith(".meta") or p.name.endswith(".pyc"):
+                return False
+            return True
+
+        seeds = sorted(p for p in src_dir.rglob("*") if _want(p))
         for sp in seeds:
             rel = sp.relative_to(src_dir).as_posix()
             dst = _seed_dst(kind, sp, dst_dir) if kind == "workflow" else (dst_dir / rel)

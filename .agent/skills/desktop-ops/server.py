@@ -438,39 +438,69 @@ def _do_seq(a):
 
 # ---------- 区域放大注册表命令（用户提案 2026-12-26） ----------
 
-def _do_region_add(a):
-    """注册视觉区域：矩形在压缩主帧上圈（归一化/主帧像素双路径同 drag），存屏幕物理像素。
+def _parse_viewport(a):
+    """region_add 坐标解析 → ((屏幕物理矩形), (主帧矩形), 错误文案)。
 
-    矩形圈住目标即可无需精确（粗定界）；精度来自区域内 1:1 操作。角点圈反了自动扶正。
-    用完即 region_del——每步注入 = 主帧 + N 裁剪，挂着不删每步白烧图片 token。"""
+    用户提案 2026-12-27：主帧（宽1280等比缩放）是视觉宿主唯一需要懂的坐标系——
+    --viewport "x1,y1,x2,y2" 单参数主帧像素为首选（模型在主帧里量到多少传多少，
+    完全不需要知道桌面完整分辨率）；--x1 --y1 --x2 --y2 等价保留；
+    --nx1 --ny1 --nx2 --ny2（0-1000归一化）降级为非视觉宿主代看用。
+    三者统一转屏幕物理矩形存注册表（内部用），模型侧文案一律只报主帧矩形+裁剪像素尺寸。"""
+    import re
     import pyautogui
-    _nkeys = ("nx1", "ny1", "nx2", "ny2")
-    if any(a.get(k) is not None for k in _nkeys):                # 归一化路径（推荐）
-        if any(a.get(k) is None for k in _nkeys):
-            return ("[缺必填参数] region_add 归一化需要 --nx1 --ny1 --nx2 --ny2 全部给出——"
-                    "在主帧/代看描述上圈住目标即可，无需精确。")
-        x1, y1 = _scale_norm(int(a["nx1"]), int(a["ny1"]))
-        x2, y2 = _scale_norm(int(a["nx2"]), int(a["ny2"]))
-        shown = f"归一化({a['nx1']},{a['ny1']})-({a['nx2']},{a['ny2']})"
-    elif all(a.get(k) is not None for k in ("x1", "y1", "x2", "y2")):   # 主帧像素路径（帧宽1280契约）
-        x1, y1 = _scale(int(a["x1"]), int(a["y1"]))
-        x2, y2 = _scale(int(a["x2"]), int(a["y2"]))
-        shown = f"主帧({a['x1']},{a['y1']})-({a['x2']},{a['y2']})"
-    else:
-        return ("[缺必填参数] region_add 需要 --nx1 --ny1 --nx2 --ny2（0-1000归一化，推荐）或 "
-                "--x1 --y1 --x2 --y2（主帧像素，帧宽1280契约）。圈住目标即可，无需精确。")
-    if x2 < x1:
-        x1, x2 = x2, x1                                        # 角点圈反自动扶正
-    if y2 < y1:
-        y1, y2 = y2, y1
     sw, sh = pyautogui.size()
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(sw, x2), min(sh, y2)
+    mw, mh = FRAME_W, int(sh * FRAME_W / sw)   # screen_capture 主帧尺寸（宽1280等比）
+    if a.get("viewport"):
+        toks = [t for t in re.split(r"[,\s]+", str(a["viewport"]).strip()) if t]
+        if len(toks) != 4:
+            return None, None, '[参数格式] --viewport 需 4 个主帧像素数：--viewport "x1,y1,x2,y2"'
+        try:
+            fx1, fy1, fx2, fy2 = (int(t) for t in toks)
+        except ValueError:
+            return None, None, '[参数格式] --viewport 的 4 个数须为整数：--viewport "x1,y1,x2,y2"'
+    elif any(a.get(k) is not None for k in ("nx1", "ny1", "nx2", "ny2")):
+        if any(a.get(k) is None for k in ("nx1", "ny1", "nx2", "ny2")):
+            return None, None, ("[缺必填参数] region_add 归一化需要 --nx1 --ny1 --nx2 --ny2 全部给出"
+                                "（0-1000，非视觉宿主代看用；视觉宿主首选 --viewport）")
+        nx1, ny1, nx2, ny2 = (int(a[k]) for k in ("nx1", "ny1", "nx2", "ny2"))
+        sx1, sy1 = _scale_norm(nx1, ny1)
+        sx2, sy2 = _scale_norm(nx2, ny2)
+        k = sw / FRAME_W
+        fx1, fy1, fx2, fy2 = int(sx1 / k), int(sy1 / k), int(sx2 / k), int(sy2 / k)
+    elif all(a.get(k) is not None for k in ("x1", "y1", "x2", "y2")):
+        fx1, fy1, fx2, fy2 = (int(a[k]) for k in ("x1", "y1", "x2", "y2"))
+    else:
+        return None, None, ('[缺必填参数] region_add 首选 --viewport "x1,y1,x2,y2"（主帧像素，'
+                            '在主帧里量到多少传多少）；非视觉宿主可用 --nx1 --ny1 --nx2 --ny2（0-1000归一化）。')
+    # 角点圈反自动扶正 + 按主帧边界钳制（模型全程只需认主帧刻度）
+    if fx2 < fx1:
+        fx1, fx2 = fx2, fx1
+    if fy2 < fy1:
+        fy1, fy2 = fy2, fy1
+    fx1, fy1 = max(0, min(fx1, mw)), max(0, min(fy1, mh))
+    fx2, fy2 = max(0, min(fx2, mw)), max(0, min(fy2, mh))
+    k = sw / FRAME_W                                 # 主帧像素 → 屏幕物理像素（同 _scale）
+    x1, y1 = int(fx1 * k), int(fy1 * k)
+    x2, y2 = min(sw, int(fx2 * k)), min(sh, int(fy2 * k))
+    return (x1, y1, x2, y2), (fx1, fy1, fx2, fy2), ""
+
+
+def _do_region_add(a):
+    """注册视觉区域（viewport = 主帧像素矩形）：粗定界→精操作两阶段。
+
+    矩形圈住目标即可无需精确（粗定界）；精度来自区域内 1:1 原生像素操作。
+    回执只报主帧矩形 + 裁剪像素尺寸——模型不需要关心桌面完整分辨率。
+    用完即 region_del——每步注入 = 主帧 + N 裁剪，挂着不删每步白烧图片 token。"""
+    rect, frec, err = _parse_viewport(a)
+    if err:
+        return err
+    x1, y1, x2, y2 = rect
+    fx1, fy1, fx2, fy2 = frec
     if x2 - x1 < 20 or y2 - y1 < 20:
-        return f"[区域过小] 裁剪 {x2-x1}x{y2-y1}（需 ≥20px 才有放大价值）"
+        return f"[区域过小] 主帧({fx1},{fy1})-({fx2},{fy2}) 裁剪 {x2-x1}x{y2-y1}（需 ≥20px 才有放大价值）"
     if max(x2 - x1, y2 - y1) > REGION_EDGE_MAX:
-        return (f"[区域过大] 裁剪长边 {max(x2-x1, y2-y1)}px 超上限 {REGION_EDGE_MAX}（1:1 保证线）——"
-                "缩小矩形或拆成多个；大目标直接用主帧操作。")
+        return (f"[区域过大] 裁剪长边 {max(x2-x1,y2-y1)}px 超上限 {REGION_EDGE_MAX}（1:1 保证线）——"
+                "缩小 --viewport 或拆成多个；大目标直接用主帧操作。")
     regs = _load_regions()
     if len(regs) >= REGION_MAX:
         return f"[区域已满] 最多 {REGION_MAX} 个（现有：{sorted(regs)}）——先 region_del 腾位。"
@@ -480,8 +510,8 @@ def _do_region_add(a):
     name = f"r{n}"
     regs[name] = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
     _save_regions(regs)
-    return (f"✅ 已注册区域 {name}：屏幕像素({x1},{y1})-({x2},{y2})，裁剪 {x2-x1}x{y2-y1} @1:1"
-            f"（来源 {shown}）。下一步帧起随主帧注入（主帧在前、区域在后）；区域内操作："
+    return (f"✅ 已注册区域 {name}：主帧({fx1},{fy1})-({fx2},{fy2}) → 裁剪 {x2-x1}x{y2-y1} @1:1"
+            f"（下一步帧起随主帧注入）；区域内操作："
             f"click --region {name} --x <裁剪x> --y <裁剪y>（裁剪局部像素，零换算）；"
             f"用完即删：region_del {name}。")
 
@@ -502,14 +532,17 @@ def _do_region_del(a):
 
 
 def _do_regions(a):
+    import pyautogui
     regs = _load_regions()
     if not regs:
-        return "（无注册区域）region_add --nx1 --ny1 --nx2 --ny2 在主帧上圈一个试试"
+        return '（无注册区域）region_add --viewport "100,100,500,500" 在主帧上圈一个试试'
+    sw, _ = pyautogui.size()
+    k = sw / FRAME_W   # 屏幕物理 → 主帧刻度（模型侧不暴露完整分辨率坐标）
     out = []
-    for n in sorted(regs, key=lambda k: int(k[1:]) if k[1:].isdigit() else 999):
+    for n in sorted(regs, key=lambda kk: int(kk[1:]) if kk[1:].isdigit() else 999):
         r = regs[n]
-        out.append(f"{n}: 屏幕像素({r['x1']},{r['y1']})-({r['x2']},{r['y2']}) "
-                   f"裁剪 {r['x2']-r['x1']}x{r['y2']-r['y1']} @1:1")
+        out.append(f"{n}: 主帧({round(r['x1']/k)},{round(r['y1']/k)})-({round(r['x2']/k)},{round(r['y2']/k)}) "
+                   f"→ 裁剪 {r['x2']-r['x1']}x{r['y2']-r['y1']} @1:1")
     return "\n".join(out)
 
 
@@ -548,7 +581,8 @@ SPEC = {
     "focus":   (_do_focus,   {"req": {"title": str}}),
     # 区域放大注册表（2026-12-26 用户提案）：坐标参数全放 opt、fn 内校验双路径（风格同 click/drag）
     "region_add": (_do_region_add, {"req": {},
-                                    "opt": {"nx1": int, "ny1": int, "nx2": int, "ny2": int,
+                                    "opt": {"viewport": str,
+                                            "nx1": int, "ny1": int, "nx2": int, "ny2": int,
                                             "x1": int, "y1": int, "x2": int, "y2": int}}),
     "region_del": (_do_region_del, {"req": {"name": str}}),
     "regions":    (_do_regions,    {}),
@@ -571,14 +605,16 @@ CAPS = """desktop-ops 键鼠服务可用命令（CLI 风格，--k v 传参）：
   cursor_position                                                   光标位置（屏幕/主帧/归一化三刻度）
   clip_r / clip_w --text <文本>                                     剪切板读/写
   wins / focus --title <关键词>                                     窗口列表/切换
-  region_add --nx1 N --ny1 N --nx2 N --ny2 N                        注册视觉放大区域（归一化圈矩形，圈住目标即可；也可 --x1..--y2 主帧像素）
+  region_add --viewport "100,100,500,500"                          注册视觉区域（单参数=主帧像素矩形；模型只需认宽1280主帧，回执报裁剪像素尺寸）
   click --region r1 --x N --y N                                    区域内点击（裁剪局部像素 @1:1 零换算；move/drag/scroll 同款）
   regions / region_del r1 / region_del all                         列出/移除/清空区域（每步注入主帧+裁剪，用完即删）
-坐标规范（三套路径互斥，优先级：区域裁剪 > 归一化 > 主帧像素；多套同给取优先者，返回文案注明）：
+坐标规范（三套路径互斥，优先级：区域裁剪 > 主帧像素 > 归一化；多套同给取优先者，返回文案注明）：
   · 区域裁剪：--region rN + --x/--y 为裁剪帧局部像素（原生1:1，量到多少传多少），须先 region_add，越界报错
-  · 归一化：nx/ny 取值 0-1000（代看描述同刻度，x/y 独立比例锚定屏幕全幅，含边界钳制）
   · 主帧像素：主帧等比缩到宽 1280（2026-12-26 修正契约），帧里量到的 (x,y) 直接传（内部 k=屏宽/1280）
+  · 归一化：nx/ny 取值 0-1000（代看描述同刻度，x/y 独立比例锚定屏幕全幅，含边界钳制）——非视觉宿主用
 修饰键 --mod：shift/ctrl/alt/win，+ 联合（如 ctrl+shift）——click=扩选/多选，drag=按住拖，scroll=ctrl缩放
+区域回执只报主帧矩形 + 裁剪像素尺寸，不暴露桌面完整分辨率坐标；
+region_add 归一化 --nx1..--ny2 仍兼容（非视觉宿主代看），视觉宿主首选 --viewport。
 ===CAPS_END==="""
 
 USAGE = {"hotkey": "hotkey 后跟键名序列，如：hotkey ctrl alt tab",
@@ -587,8 +623,10 @@ USAGE = {"hotkey": "hotkey 后跟键名序列，如：hotkey ctrl alt tab",
          "drag": "坐标三选一：--region + --x1 --y1 --x2 --y2（区域裁剪1:1）/ --nx1 --ny1 --nx2 --ny2（0-1000归一化）/"
                  " --x1 --y1 --x2 --y2（主帧像素）。",
          "scroll": "坐标三选一同 click（坐标可全省=当前光标处）：--region + --x --y / --nx --ny / --x --y。",
-         "seq": "每个子命令用引号包成一个参数，如：seq \"click --nx 500 --ny 300\" \"wait --duration 1.5\" "
-                "\"click --nx 600 --ny 400\"（≤10条，顺序执行首败即停，内层含引号换外层引号种类）。"}
+         "seq": "每个子命令用引号包成一个参数，如：seq 「click --nx 500 --ny 300」 「wait --duration 1.5」 "
+                "「click --nx 600 --ny 400」（≤10条，顺序执行首败即停，内层含引号换外层引号种类）。",
+         "region_add": '首选 --viewport "x1,y1,x2,y2"（主帧像素，宽1280主帧里量到多少传多少）；'
+                       "非视觉宿主可用 --nx1 --ny1 --nx2 --ny2（0-1000归一化）。"}
 
 
 def _coerce(v, ty):

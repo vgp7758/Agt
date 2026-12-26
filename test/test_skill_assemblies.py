@@ -302,6 +302,28 @@ def test_imgfeed_tool_file_path(frame_env):
     assert r.startswith("@@IMGFEED@@") and fake2_b64 in r
 
 
+def test_imgfeed_tool_multi_path(frame_env):
+    """多帧收集（2026-12-26 用户提案：desktop-ops screen_capture 主帧+区域裁剪）：
+    工具输出多行路径 → 多哨兵全收（非取首），行序=帧序（主帧在前、区域随后）。"""
+    s, _, _, tmp_path = frame_env
+
+    def multi_path_tool() -> str:
+        """返回主帧+区域裁剪两行路径（测试）。"""
+        a = tmp_path / "desktop_ops_frame.png"
+        b = tmp_path / "desktop_ops_region_r1.png"
+        a.write_bytes(b"\x89PNGMAIN00")
+        b.write_bytes(b"\x89PNGREGION0")
+        return f"{a}\n{b}"
+
+    s._asm_workflow_tools = Toolbox(Tool(multi_path_tool))
+    r = _asm_image_feed_from_tool("multi_path_tool()", s)
+    sens = IMGFEED_SENTINEL_RE.findall(r)
+    assert len(sens) == 2                                    # 两帧都收（不再取首）
+    assert sens[0][1].endswith(base64.b64encode(b"\x89PNGMAIN00").decode())
+    assert sens[1][1].endswith(base64.b64encode(b"\x89PNGREGION0").decode())
+    assert IMGFEED_SENTINEL_RE.sub("", r).strip() == ""      # 哨兵抽净不漏文本
+
+
 def test_imgfeed_tool_two_arg_mapping_and_degradation(frame_env):
     s, _, _, _ = frame_env
     r = _asm_image_feed_from_tool("skill_use('svc','frame')", s)   # 双参位置映射 name/command

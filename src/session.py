@@ -655,8 +655,9 @@ def _asm_image_feed_from_tool(expr: str, session) -> str:
     """image_feed tool: 帧提供者（2026-10-16 plan p_76f6623b）：调工具箱工具取帧。
     expr 形如 skill_use('desktop-ops','frame') / screen_frame()——位置实参按工具 schema
     的必填参数顺序映射（双参工具 skill_use 因此可用；装配 tool: 项的单参管线不适用）。
-    工具输出提取帧：① data:image/*;base64 内联（服务直接回 data URL）；
-    ② 输出文本里的图片文件路径（相对 workspace）。
+    工具输出提取帧（2026-12-26 多帧化）：① data:image/*;base64 内联（服务直接回 data URL）；
+    ② 输出文本里的图片文件路径（相对 workspace）——两者全收非取首，多路径多哨兵
+    （desktop-ops screen_capture 输出主帧+区域裁剪多行路径，行序=帧序）。
     失败降级一行文字（与 http/file 失联同语义，不炸投影）。"""
     from multiagent import _parse_tool_expr
     parsed = _parse_tool_expr(expr or "")
@@ -694,10 +695,12 @@ def _asm_image_feed_from_tool(expr: str, session) -> str:
     except Exception as e:
         _LOG.warning("image_feed 帧提供者 %s 执行失败：%s", tname, e)
         return f"[image_feed 帧提供者 {tname} 执行失败：{type(e).__name__}]"
+    ts = int(time.time())
+    sens = []   # 多帧支持（2026-12-26 用户提案：desktop-ops screen_capture 主帧+区域裁剪）：
     m = re.search(r"data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)", out)
-    if m:
+    if m:        # 收集而非取首——同 ts 下 tail_frames 稳定排序保持输出行序 = 帧序
         b64 = re.sub(r"\s+", "", m.group(2))
-        return f"@@IMGFEED@@{int(time.time())}@@data:{m.group(1)};base64,{b64}@@"
+        sens.append(f"@@IMGFEED@@{ts}@@data:{m.group(1)};base64,{b64}@@")
     for cand in re.findall(r"[^\s`'\"]+\.(?:png|jpe?g|gif|webp|bmp)", out, re.IGNORECASE)[:5]:
         p = Path(cand)
         if not p.is_absolute():
@@ -705,7 +708,9 @@ def _asm_image_feed_from_tool(expr: str, session) -> str:
         if p.exists() and p.is_file():
             data = p.read_bytes()
             mime = mimetypes.guess_type(str(p))[0] or "image/png"
-            return f"@@IMGFEED@@{int(time.time())}@@data:{mime};base64,{base64.b64encode(data).decode()}@@"
+            sens.append(f"@@IMGFEED@@{ts}@@data:{mime};base64,{base64.b64encode(data).decode()}@@")
+    if sens:   # 多哨兵按行拼接：IMGFEED_SENTINEL_RE.findall 逐个抽进 tail_frames（主帧在前、区域随后）
+        return "\n".join(sens)
     return (f"[image_feed 帧提供者未返回图像（{tname}）：{out[:120]}]" if out
             else f"[image_feed 帧提供者 {tname} 无输出]")
 

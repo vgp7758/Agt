@@ -14,5 +14,5 @@
 
 ## 职责边界
 
-- 画面能力来自 image_feed 装配段（desktop-frame 服务），键鼠能力来自 desktop-ops 技能——两者缺一不可，发现缺工具/黑屏先在回复里说明，不要盲操作。
+- 画面能力来自 image_feed 装配段（由装备的 desktop-ops 技能自带：每步主帧 + 已注册区域裁剪），键鼠能力来自 desktop-ops 技能——发现缺工具/黑屏先在回复里说明，不要盲操作。
 - 看桌面不要找 vision（它没有操作能力）；纯文件/代码任务找 coder 类 Agent。

@@ -30,7 +30,11 @@ skill_use("desktop-ops", "wait --duration 2")                       # 原地等�
 skill_use("desktop-ops", 'seq "click --nx 500 --ny 300" "wait --duration 1.5" "click --nx 600 --ny 400"')  # 批量连续执行
 skill_use("desktop-ops", "cursor_position")                        # 光标位置（屏幕/主帧/归一化三刻度）
 skill_use("desktop-ops", "clip_r")                                # 读剪切板
-skill_use("desktop-ops", 'clip_w --text "一段文字"')               # 写剪切板
+skill_use("desktop-ops", "clip_w --text \"一段文字\"")                # 写剪切板（自动备份原内容，clip_restore 可恢复）
+skill_use("desktop-ops", "clip_restore")                            # 恢复覆盖前的用户原剪切板
+skill_use("desktop-ops", "disarm")                                 # 安全门急停：拦截所有键鼠输入动作（只读命令仍可用）
+skill_use("desktop-ops", "arm")                                    # 恢复武装；gate_status 查状态
+skill_use("desktop-ops", "audit --n 20")                           # 查看审计日志尾部（内容脱敏）
 skill_use("desktop-ops", "wins")                                  # 窗口清单（标题|位置|前台标记）
 skill_use("desktop-ops", "focus --title 记事本")                   # 按标题模糊切窗
 skill_use("desktop-ops", 'region_add --viewport "100,100,500,500"')  # 注册视觉放大区域（主帧像素矩形，主帧量到多少传多少）
@@ -87,6 +91,12 @@ region_del r1                                             # 用完即删！裁�
 - 上限 **3 个区域**、裁剪长边 ≤**1280**（超限报错——缩小矩形或拆多个；大目标直接用主帧）。
 - 帧序固定：**主帧在前、区域按注册名排序**——对号入座靠确定性顺序。
 - 非视觉宿主（代看给 0-1000 归一化坐标）用 `region_add --nx1 --ny1 --nx2 --ny2`；区域裁剪纯为视觉宿主服务，不代看。
+
+## 安全治理（真桌面操作护栏）
+
+- **审计日志**：每条命令在 `~/.agt/logs/desktop_ops.log` 留一行（时间｜命令｜回执；seq 子命令逐条记账，2MB 自动轮转）。`clip_w/type` 文本与 `clip_r` 回执**脱敏不记**（可能含密码）。`audit --n 20` 查尾部。
+- **arm/disarm 安全门**：`disarm` 后所有注入键鼠输入的命令（click/move/drag/scroll/mouse_down/up/key/hold_key/type/hotkey）一律拦截，只读命令（wins/regions/clip_r/cursor_position/audit/gate_status）与 `arm` 仍可用；状态落盘 `~/.agt/desktop_ops_armed.json`，**服务重启不会自动复武装**。人工急停也可终端直呼 `python .agent/skills/desktop-ops/server.py disarm`（不连 stdin 服务）。
+- **剪切板备份**：`clip_w`（及中文 `type` 的粘贴路径）覆盖用户剪贴板前自动备份到 `~/.agt/desktop_ops_clipboard_backup.txt`，`clip_restore` 一键还原。
 
 ## 操作纪律
 

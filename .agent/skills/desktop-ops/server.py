@@ -14,6 +14,7 @@
   （"坐标0-1000归一化"）零换算直点屏幕用它（2026-11-04 用户提案）。
 """
 import json
+import re
 import shlex
 import sys
 import time
@@ -21,6 +22,70 @@ from pathlib import Path
 
 FRAME_W = 1280
 NORM_MAX = 1000   # 归一化坐标上限：0-1000 锚定屏幕全幅（代看描述同款刻度）
+
+# 安全治理三件套（用户提案 2026-12-27）：审计日志 / arm-disarm 安全门 / clip_w 备份
+# 全部落盘 ~/.agt 跨进程共享，服务重启不静默复位；日志 2MB 轮转控 C 盘增长。
+LOG_PATH = Path.home() / ".agt" / "logs" / "desktop_ops.log"
+LOG_MAX_BYTES = 2 * 1024 * 1024
+ARM_PATH = Path.home() / ".agt" / "desktop_ops_armed.json"
+CLIP_BACKUP = Path.home() / ".agt" / "desktop_ops_clipboard_backup.txt"
+# 会向真桌面注入输入/按键的命令——disarm 时全部拦截（只读与状态命令仍可用）
+INPUT_CMDS = frozenset({"click", "move", "drag", "scroll", "mouse_down", "mouse_up",
+                        "key", "hold_key", "type", "hotkey"})
+
+
+def _armed() -> bool:
+    """安全门状态：默认 armed=True（存量流程不破），disarm 后持久化，重启不自动复武装。"""
+    try:
+        data = json.loads(ARM_PATH.read_text(encoding="utf-8"))
+        return bool(data.get("armed", True))
+    except Exception:
+        return True
+
+
+def _set_armed(flag: bool) -> None:
+    ARM_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ARM_PATH.write_text(json.dumps({"armed": flag,
+                                    "ts": time.strftime("%Y-%m-%d %H:%M:%S")},
+                                   ensure_ascii=False), encoding="utf-8")
+
+
+def _audit(cmd: str, line: str, result: str) -> None:
+    """每命令一行审计日志（run_command 唯一入口，seq 子命令逐条记账）。
+
+    脱敏：clip_w/type 的命令原文（含文本）、seq 原文（含子命令）与 seq 回执
+    （含子命令结果，可能夹带 clip_r 的剪贴板内容）不记——子命令逐条记账且各自脱敏；
+    clip_r 的回执（剪贴板内容）不记——剪切板可能含密码。日志失败绝不炸命令执行。"""
+    try:
+        if cmd in ("clip_w", "type"):
+            c = line.split(" ", 1)[0] + " [内容已脱敏]"
+            r = str(result)
+        elif cmd == "seq":
+            c = "seq [子命令见下条·内容已脱敏]"
+            r = ("[批量有失败·子项见下条]" if str(result).startswith("⚠️")
+                 else "[批量完成·子项见下条]")
+        else:
+            c = line
+            r = "[已读剪切板·内容脱敏]" if cmd == "clip_r" else str(result)
+        flat = lambda s: re.sub(r"\s+", " ", s).strip()[:260]
+        entry = f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {flat(c)} | {flat(r)}\n"
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > LOG_MAX_BYTES:
+            LOG_PATH.replace(LOG_PATH.parent / "desktop_ops.log.1")   # 单代轮转
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(entry)
+    except Exception:
+        pass
+
+
+def _backup_clipboard(text: str) -> None:
+    """覆盖用户剪切板前先备份（clip_restore 恢复；与 type 中文路径共用）。"""
+    try:
+        CLIP_BACKUP.parent.mkdir(parents=True, exist_ok=True)
+        CLIP_BACKUP.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+
 
 # 区域放大注册表（用户提案 2026-12-26）：模型在压缩主帧上圈矩形注册 → screen_capture
 # 每步从原生截图按矩形裁 1:1 帧随主帧注入 → 区域内操作用裁剪局部坐标（零换算）。
@@ -260,6 +325,7 @@ def _do_type(a):
         import pyautogui
         pyautogui.FAILSAFE = False
         old = pyperclip.paste()
+        _backup_clipboard(old)             # 与 clip_w 统一：覆盖前留备份，clip_restore 可救场
         pyperclip.copy(text)
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.15)
@@ -282,8 +348,21 @@ def _do_clip_r(a):
 
 def _do_clip_w(a):
     import pyperclip
+    old = pyperclip.paste()
+    _backup_clipboard(old)      # 覆盖用户剪贴板前备份（clip_restore 恢复）
     pyperclip.copy(a["text"])
-    return f"✅ 已写 {len(a['text'])} 字符到剪切板"
+    return f"✅ 已写 {len(a['text'])} 字符到剪切板（原内容已备份，clip_restore 恢复）"
+
+
+def _do_clip_restore(a):
+    """恢复 clip_w / type 中文路径覆盖前的用户原剪贴板内容。"""
+    import pyperclip
+    try:
+        old = CLIP_BACKUP.read_text(encoding="utf-8")
+    except Exception:
+        return "[无备份] 没有可恢复的剪切板备份"
+    pyperclip.copy(old)
+    return f"✅ 已恢复原剪切板（{len(old)} 字符）"
 
 
 def _do_wins(a):
@@ -436,6 +515,38 @@ def _do_seq(a):
     return ("⚠️ 批量有失败，已停（后续跳过）：\n" if failed else "✅ 批量完成：\n") + "\n".join(out)
 
 
+# ---------- 安全治理命令（用户提案 2026-12-27） ----------
+
+def _do_arm(a):
+    _set_armed(True)
+    return "✅ 安全门已武装（arm）——桌面键鼠输入动作恢复执行"
+
+
+def _do_disarm(a):
+    _set_armed(False)
+    return "🛑 安全门已解除武装（disarm）——键鼠输入动作全部拦截；只读命令与 arm 仍可用"
+
+
+def _do_gate_status(a):
+    return (f"安全门：{'✅ armed（输入可用）' if _armed() else '🛑 disarmed（输入已拦截）'}"
+            f" | 审计日志：{LOG_PATH}")
+
+
+def _do_audit(a):
+    """查看审计日志尾部（默认 20 行，上限 100；命令与结果均已脱敏）。"""
+    n = int(a.get("n", 20))
+    if not 1 <= n <= 100:
+        return f"[非法条数] {n}（1~100）"
+    try:
+        lines = LOG_PATH.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return "（暂无审计日志）"
+    if not lines:
+        return "（暂无审计日志）"
+    tail = lines[-n:]
+    return f"审计日志（共 {len(lines)} 行，最近 {len(tail)} 行；{LOG_PATH}）：\n" + "\n".join(tail)
+
+
 # ---------- 区域放大注册表命令（用户提案 2026-12-26） ----------
 
 def _parse_viewport(a):
@@ -577,6 +688,11 @@ SPEC = {
     "seq":     (_do_seq,     {"req": {"cmds": [str]}}),
     "clip_r":  (_do_clip_r,  {}),
     "clip_w":  (_do_clip_w,  {"req": {"text": str}}),
+    "clip_restore": (_do_clip_restore, {}),
+    "arm":     (_do_arm,     {}),
+    "disarm":  (_do_disarm,  {}),
+    "gate_status": (_do_gate_status, {}),
+    "audit":   (_do_audit,   {"opt": {"n": int}}),
     "wins":    (_do_wins,    {}),
     "focus":   (_do_focus,   {"req": {"title": str}}),
     # 区域放大注册表（2026-12-26 用户提案）：坐标参数全放 opt、fn 内校验双路径（风格同 click/drag）
@@ -603,7 +719,10 @@ CAPS = """desktop-ops 键鼠服务可用命令（CLI 风格，--k v 传参）：
   wait --duration 2                                                 原地等待（0.1~60s，等加载原语；返回后下一步投影带新帧）
   seq "子命令1" "wait --duration 1.5" "子命令3"                     批量连续执行（顺序执行/首败即停/后续跳过/≤10条；杀手组合：点击→wait→点击单次往返）
   cursor_position                                                   光标位置（屏幕/主帧/归一化三刻度）
-  clip_r / clip_w --text <文本>                                     剪切板读/写
+  clip_r / clip_w --text <文本>                                     剪切板读/写（clip_w 覆盖前自动备份原内容）
+  clip_restore                                                      恢复 clip_w / type 覆盖前的原剪切板
+  arm / disarm / gate_status                                        安全门：武装/解除武装（拦截10类输入命令）/查状态；CLI 直呼 python server.py disarm 可人工急停
+  audit [--n 20]                                                    查看审计日志尾部（1~100行，内容脱敏；~/.agt/logs/desktop_ops.log）
   wins / focus --title <关键词>                                     窗口列表/切换
   region_add --viewport "100,100,500,500"                          注册视觉区域（单参数=主帧像素矩形；模型只需认宽1280主帧，回执报裁剪像素尺寸）
   click --region r1 --x N --y N                                    区域内点击（裁剪局部像素 @1:1 零换算；move/drag/scroll 同款）
@@ -639,7 +758,8 @@ def _coerce(v, ty):
     return v
 
 
-def run_command(line: str) -> str:
+def _dispatch(line: str) -> str:
+    """命令分发（所有早退路径的错误文案也由外层 run_command 统一记账）。"""
     try:
         toks = shlex.split(line or "")
     except ValueError as e:
@@ -647,6 +767,9 @@ def run_command(line: str) -> str:
     if not toks:
         return "[空命令]"
     cmd, raw = toks[0], toks[1:]
+    if cmd in INPUT_CMDS and not _armed():
+        return (f"[已解除武装] {cmd} 被安全门拦截（桌面键鼠动作已暂停）——"
+                "人工确认后执行 arm 恢复；只读命令（wins/regions/clip_r/cursor_position/audit/gate_status）仍可用。")
     if cmd not in SPEC:
         return f"[未知命令] {cmd}。可用：{'/'.join(SPEC)}"
     fn, spec = SPEC[cmd]
@@ -687,8 +810,28 @@ def run_command(line: str) -> str:
     return fn(a)
 
 
+def run_command(line: str) -> str:
+    """命令唯一入口：安全门 + 审计包裹（seq 子命令递归亦逐条记账）。"""
+    try:
+        toks = shlex.split(line or "")
+    except ValueError:
+        cmd = "?"
+    else:
+        cmd = toks[0] if toks else "?"
+    result = _dispatch(line)
+    _audit(cmd, line, result)
+    return result
+
+
 def main():
     _dpi_aware()   # 物理像素坐标空间（与 screen_capture.py 同款；见 _dpi_aware 文档）
+    # 人工急停 CLI 直呼口：python server.py disarm|arm|status（无需连 stdin 服务进程，
+    # 状态落盘跨进程共享——人可直接从终端一键暂停真桌面输入，agent 不能绕过）
+    if len(sys.argv) > 1:
+        arg = sys.argv[1].lower()
+        if arg in ("arm", "disarm", "status"):
+            print(run_command("gate_status" if arg == "status" else arg))
+            return
     sys.stdout.write(CAPS + "\n")
     sys.stdout.flush()
     for line in sys.stdin:

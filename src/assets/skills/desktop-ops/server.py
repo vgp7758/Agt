@@ -96,10 +96,12 @@ def _scale_norm(nx, ny):
     return (max(0, min(sw - 1, int(nx * kx))), max(0, min(sh - 1, int(ny * ky))))
 
 
-def _click_move_xy(a, cmd):
-    """click/move 坐标解析（三套路径互斥：区域裁剪 > 归一化 > 帧像素）。
+def _click_move_xy(a, cmd, allow_no_xy=False):
+    """click/move/scroll 坐标解析（三套路径互斥：区域裁剪 > 归一化 > 帧像素）。
 
     返回 (sx, sy, 文案坐标, 标注)；失败返回 (None, None, 缺参文案, "")。
+    allow_no_xy=True 且三套坐标全缺（scroll 专用）：返回 (None, None, "", "")——
+    调用方在当前光标处操作（Anthropic scroll 同款语义，省一次定位往返）。
     区域路径（2026-12-26 用户提案）：--region rN + --x --y 为区域裁剪帧的局部像素
     （1:1 原生像素——裁剪帧里量到多少就传多少），服务端只加矩形原点；
     落点越界报错（区域路径仅限区域内操作，区域外目标走主帧两套路径）。"""
@@ -134,9 +136,25 @@ def _click_move_xy(a, cmd):
         x, y = int(a["x"]), int(a["y"])
         sx, sy = _scale(x, y)
         return sx, sy, f"({x},{y})", ""
+    if allow_no_xy and "region" not in a and "nx" not in a and "ny" not in a \
+            and "x" not in a and "y" not in a:
+        return (None, None, "", "")                              # 光标处操作（scroll）
     return (None, None,
             f"[缺必填参数] {cmd} 需要 --x --y（帧像素）或 --nx --ny（0-1000归一化）。{USAGE.get(cmd, '')}",
             "")
+
+
+def _hold_mods(mod):
+    """修饰键按住（click/drag/scroll --mod，2026-12-27）：返回 (按下序列, 弹起序列)。
+
+    mod 形如 shift / ctrl / alt / win / ctrl+shift（+ 联合）。空/非法返回空序列
+    （非法修饰键直接忽略不炸——pyautogui.keyDown 未知键会抛，宁可不按）。"""
+    if not mod:
+        return [], []
+    keys = [k.strip().lower() for k in str(mod).split("+") if k.strip()]
+    legal = {"shift", "ctrl", "alt", "win", "super", "cmd", "windows"}
+    keys = [k for k in keys if k in legal]
+    return keys, list(reversed(keys))
 
 
 def _do_click(a):
@@ -145,9 +163,17 @@ def _do_click(a):
     sx, sy, shown, note = _click_move_xy(a, "click")
     if sx is None:
         return shown
-    pyautogui.click(sx, sy, button=a.get("button", "left"),
-                    clicks=2 if a.get("double") else 1, interval=0.1)
-    return f"✅ 已点击 {shown}{note} {a.get('button', 'left')}{' 双击' if a.get('double') else ''}"
+    downs, ups = _hold_mods(a.get("mod"))
+    for k in downs:
+        pyautogui.keyDown(k)
+    clicks = 3 if a.get("triple") else (2 if a.get("double") else 1)
+    pyautogui.click(sx, sy, button=a.get("button", "left"), clicks=clicks, interval=0.1)
+    for k in ups:
+        pyautogui.keyUp(k)
+    mark = {"double": " 双击", "triple": " 三击"}.get("triple" if a.get("triple")
+            else ("double" if a.get("double") else ""), "")
+    mod_s = f"（按住 {a['mod']}）" if downs else ""
+    return f"✅ 已点击 {shown}{note} {a.get('button', 'left')}{mark}{mod_s}"
 
 
 def _do_move(a):
@@ -179,8 +205,14 @@ def _do_drag(a):
                 return (f"[越界] {lab}裁剪坐标 ({cx},{cy}) 超出区域 {name} 范围——"
                         f"区域路径仅限区域内拖拽，跨区域目标走主帧路径。{USAGE.get('drag', '')}")
         pyautogui.moveTo(p, q, duration=0.15)
+        downs, ups = _hold_mods(a.get("mod"))
+        for k in downs:
+            pyautogui.keyDown(k)
         pyautogui.drag(r - p, s - q, duration=float(a.get("duration", 0.4)), button="left")
-        return f"✅ 已拖拽 {name}裁剪({x1},{y1})→({x2},{y2})（区域路径·1:1）"
+        for k in ups:
+            pyautogui.keyUp(k)
+        mod_s = f"（按住 {a['mod']}）" if downs else ""
+        return f"✅ 已拖拽 {name}裁剪({x1},{y1})→({x2},{y2})（区域路径·1:1）{mod_s}"
     _nkeys = ("nx1", "ny1", "nx2", "ny2")
     if any(a.get(k) is not None for k in _nkeys):                # 归一化路径（优先，需四参齐全）
         if any(a.get(k) is None for k in _nkeys):
@@ -199,8 +231,14 @@ def _do_drag(a):
         return ("[缺必填参数] drag 需要 --x1 --y1 --x2 --y2（帧像素）或 "
                 "--nx1 --ny1 --nx2 --ny2（0-1000归一化）。" + USAGE.get("drag", ""))
     pyautogui.moveTo(p, q, duration=0.15)
+    downs, ups = _hold_mods(a.get("mod"))
+    for k in downs:
+        pyautogui.keyDown(k)
     pyautogui.drag(r - p, s - q, duration=float(a.get("duration", 0.4)), button="left")
-    return f"✅ 已拖拽 ({x1},{y1})→({x2},{y2}){note}"
+    for k in ups:
+        pyautogui.keyUp(k)
+    mod_s = f"（按住 {a['mod']}）" if downs else ""
+    return f"✅ 已拖拽 ({x1},{y1})→({x2},{y2}){note}{mod_s}"
 
 
 def _do_key(a):
@@ -275,6 +313,127 @@ def _do_focus(a):
         w.minimize(); w.restore()
     time.sleep(0.3)   # 等前台切换稳定
     return f"✅ 已切换窗口：{w.title[:60]}"
+
+
+# ---------- 复合动作空间（2026-12-27 用户提案：补齐 Anthropic toolset 缺口 P1/P3） ----------
+# scroll/hold_key/mouse_down/mouse_up/wait/cursor_position/seq——动作空间至此与
+# computer_toolset 17 成员对齐（另多 wins/focus/clip_r/clip_w/regions 五类本地增强）。
+# 上限取值（真桌面失控保护，非沙箱可比 Anthropic 300s）：hold 30s / wait 60s / seq 10 条。
+
+def _do_scroll(a):
+    """滚动（Anthropic scroll 同款语义）：坐标可省=当前光标处滚，三套坐标路径同 click。
+
+    direction up/down/left/right（默认 down），amount 滚轮格数（默认 3），
+    --mod ctrl = 缩放（浏览器/编辑器），shift = 横滚切换等。"""
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    d = str(a.get("direction", "down")).lower()
+    if d not in ("up", "down", "left", "right"):
+        return f"[非法方向] {d}（up/down/left/right）"
+    amount = int(a.get("amount", 3))
+    if not 1 <= amount <= 50:
+        return f"[非法格数] {amount}（1~50）"
+    sx, sy, shown, note = _click_move_xy(a, "scroll", allow_no_xy=True)
+    if shown.startswith("["):
+        return shown
+    pos_s = shown + note if shown else "当前光标处"
+    downs, ups = _hold_mods(a.get("mod"))
+    for k in downs:
+        pyautogui.keyDown(k)
+    try:
+        pyautogui.hscroll(amount if d == "right" else -amount) if d in ("left", "right") \
+            else pyautogui.scroll(amount if d == "up" else -amount)
+    finally:
+        for k in ups:
+            pyautogui.keyUp(k)
+    mod_s = f"（按住 {a['mod']}）" if downs else ""
+    return f"✅ 已滚动 {d} {amount} 格 @ {pos_s}{mod_s}"
+
+
+def _do_hold_key(a):
+    """按住键 duration 秒后释放（try/finally 保证释放——卡死也不留按键悬空）。
+
+    真桌面护栏：上限 30s（Anthropic 300s 是沙箱场景，真机失控代价不同）。"""
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    dur = float(a.get("duration", 1.0))
+    if not 0.05 <= dur <= 30:
+        return f"[非法时长] {dur}s（0.05~30）"
+    key = str(a["key"]).lower()
+    try:
+        pyautogui.keyDown(key)
+        time.sleep(dur)
+    finally:
+        pyautogui.keyUp(key)
+    return f"✅ 已按住 {a['key']} {dur}s"
+
+
+def _do_mouse_down(a):
+    """光标处按下鼠标键（配合 move + mouse_up 表达 drag 表达不了的复合拖拽：
+    带停顿选区、表格框选——Anthropic 同款拆解）。默认左键，--button 可换。"""
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    btn = a.get("button", "left")
+    pyautogui.mouseDown(button=btn)
+    return f"✅ 已按下 {btn} 键（光标处）——move 后 mouse_up 释放"
+
+
+def _do_mouse_up(a):
+    """释放鼠标键（mouse_down 的配对；键卡死时也可单独调用救场）。"""
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    btn = a.get("button", "left")
+    pyautogui.mouseUp(button=btn)
+    return f"✅ 已释放 {btn} 键"
+
+
+def _do_wait(a):
+    """原地等待（等加载原语，Anthropic wait）：返回后宿主下一步投影自带新帧=看效果。
+
+    上限 60s；服务不超时（stdin 协议无超时），seq 内嵌 wait 是黄金组合。"""
+    dur = float(a.get("duration", 1.0))
+    if not 0.1 <= dur <= 60:
+        return f"[非法时长] {dur}s（0.1~60）"
+    time.sleep(dur)
+    return f"✅ 已等待 {dur}s（下一步投影带新帧）"
+
+
+def _do_cursor_position(a):
+    """报告光标位置（Anthropic cursor_position）：三套刻度同报，宿主按需取用。"""
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    x, y = pyautogui.position()
+    sw, sh = pyautogui.size()
+    return (f"光标 屏幕({x},{y}) | 主帧({int(x * FRAME_W / sw)},{int(y * FRAME_W / sw)})"
+            f" | 归一化({int(x * NORM_MAX / sw)},{int(y * NORM_MAX / sh)})")
+
+
+def _do_seq(a):
+    """批量动作入队连续执行（Anthropic batch 同款语义，2026-12-27 用户提案）。
+
+    每个子命令引号包成一个参数（shlex 已解析好 --cmds 列表）；顺序执行、首败即停
+    ——失败后全部跳过（后续动作假设前序成功），每子命令一行回执。
+    杀手组合：点开菜单 → wait 等加载 → 点子项，单次往返省 2 趟 API + 2 份帧 token。
+    上限 10 条（真桌面护栏）；拒绝嵌套 seq；失败判定=回执以 [ 开头（服务错误文案约定）。"""
+    cmds = a.get("cmds") or []
+    if not 1 <= len(cmds) <= 10:
+        return f"[非法批量] 子命令 {len(cmds)} 条（1~10）"
+    out = []
+    failed = False
+    for i, c in enumerate(cmds, 1):
+        c = str(c).strip()
+        if not c:
+            return "[空子命令] seq 内含空串"
+        if c.split()[0] == "seq":
+            return "[拒绝嵌套] seq 子命令不能是 seq"
+        if failed:
+            out.append(f"  ⏭️ [{i}] {c} —— 已跳过（前序失败）")
+            continue
+        r = run_command(c)
+        out.append(f"  {'✅' if not r.startswith('[') else '❌'} [{i}] {c}\n  {r}")
+        if r.startswith("["):
+            failed = True
+    return ("⚠️ 批量有失败，已停（后续跳过）：\n" if failed else "✅ 批量完成：\n") + "\n".join(out)
 
 
 # ---------- 区域放大注册表命令（用户提案 2026-12-26） ----------
@@ -361,17 +520,28 @@ def _do_regions(a):
 SPEC = {
     "click":   (_do_click,   {"req": {},
                               "opt": {"x": int, "y": int, "nx": int, "ny": int,
-                                      "region": str, "button": str, "double": bool}}),
+                                      "region": str, "button": str, "double": bool,
+                                      "triple": bool, "mod": str}}),
     "move":    (_do_move,    {"req": {},
                               "opt": {"x": int, "y": int, "nx": int, "ny": int,
                                       "region": str}}),
     "drag":    (_do_drag,    {"req": {},
                               "opt": {"x1": int, "y1": int, "x2": int, "y2": int,
                                       "nx1": int, "ny1": int, "nx2": int, "ny2": int,
-                                      "region": str, "duration": float}}),
+                                      "region": str, "duration": float, "mod": str}}),
+    "scroll":  (_do_scroll,  {"req": {},
+                              "opt": {"x": int, "y": int, "nx": int, "ny": int,
+                                      "region": str, "direction": str, "amount": int,
+                                      "mod": str}}),
+    "mouse_down": (_do_mouse_down, {"opt": {"button": str}}),
+    "mouse_up":   (_do_mouse_up,   {"opt": {"button": str}}),
+    "cursor_position": (_do_cursor_position, {}),
     "key":     (_do_key,     {"req": {"key": str}, "opt": {"presses": int}}),
+    "hold_key": (_do_hold_key, {"req": {"key": str}, "opt": {"duration": float}}),
     "type":    (_do_type,    {"req": {"text": str}, "opt": {"interval": float}}),
     "hotkey":  (_do_hotkey,  {"req": {"keys": [str]}}),
+    "wait":    (_do_wait,    {"req": {}, "opt": {"duration": float}}),
+    "seq":     (_do_seq,     {"req": {"cmds": [str]}}),
     "clip_r":  (_do_clip_r,  {}),
     "clip_w":  (_do_clip_w,  {"req": {"text": str}}),
     "wins":    (_do_wins,    {}),
@@ -385,30 +555,40 @@ SPEC = {
 }
 
 CAPS = """desktop-ops 键鼠服务可用命令（CLI 风格，--k v 传参）：
-  click --nx 500 --ny 300 [--button left|right|middle] [--double True]  点击（0-1000归一化，直接锚定屏幕，推荐非视觉宿主用）
-  click --x N --y N [...]                                           点击（帧像素路径保留：视觉宿主用，帧宽1280约定）
-  move --nx 500 --ny 300  /  move --x N --y N                       移动（悬停；两套坐标同上，归一化优先）
-  drag --nx1 N --ny1 N --nx2 N --ny2 N [--duration 0.4]             拖拽（归一化路径）
-  drag --x1 N --y1 N --x2 N --y2 N [--duration 0.4]                 拖拽（帧像素路径）
+  click --nx 500 --ny 300 [--button left|right|middle] [--double True] [--triple True] [--mod ctrl+shift]  点击（0-1000归一化；--triple 三击选段落；--mod 动作期间按住修饰键）
+  click --x N --y N [...]                                           点击（主帧像素路径：帧宽1280契约）
+  move --nx 500 --ny 300  /  move --x N --y N                       移动（悬停；两套坐标同上）
+  drag --nx1 N --ny1 N --nx2 N --ny2 N [--duration 0.4] [--mod ctrl]  拖拽（归一化路径；--mod ctrl=按住拖=复制类语义）
+  drag --x1 N --y1 N --x2 N --y2 N [--duration 0.4]                 拖拽（主帧像素路径）
+  scroll [--nx N --ny N] [--direction up|down|left|right] [--amount 3] [--mod ctrl]  滚动（坐标省略=当前光标处；--mod ctrl=缩放）
+  mouse_down / mouse_up [--button left]                             光标处按下/释放鼠标（复合拖拽 = move + mouse_down + move + mouse_up）
   key <键名> [--presses N]                                          单键（enter/esc/tab/win/...）
+  hold_key <键名> [--duration 1.0]                                  按住键N秒（0.05~30；try/finally 保证释放）
   type <文本> [--interval 0.03]                                     输入文本（中文自动走剪切板）
   hotkey k1 k2 [k3...]                                              组合键（如 hotkey ctrl c）
+  wait --duration 2                                                 原地等待（0.1~60s，等加载原语；返回后下一步投影带新帧）
+  seq "子命令1" "wait --duration 1.5" "子命令3"                     批量连续执行（顺序执行/首败即停/后续跳过/≤10条；杀手组合：点击→wait→点击单次往返）
+  cursor_position                                                   光标位置（屏幕/主帧/归一化三刻度）
   clip_r / clip_w --text <文本>                                     剪切板读/写
   wins / focus --title <关键词>                                     窗口列表/切换
   region_add --nx1 N --ny1 N --nx2 N --ny2 N                        注册视觉放大区域（归一化圈矩形，圈住目标即可；也可 --x1..--y2 主帧像素）
-  click --region r1 --x N --y N                                    区域内点击（裁剪局部像素 @1:1 零换算；move/drag 同款）
+  click --region r1 --x N --y N                                    区域内点击（裁剪局部像素 @1:1 零换算；move/drag/scroll 同款）
   regions / region_del r1 / region_del all                         列出/移除/清空区域（每步注入主帧+裁剪，用完即删）
 坐标规范（三套路径互斥，优先级：区域裁剪 > 归一化 > 主帧像素；多套同给取优先者，返回文案注明）：
   · 区域裁剪：--region rN + --x/--y 为裁剪帧局部像素（原生1:1，量到多少传多少），须先 region_add，越界报错
   · 归一化：nx/ny 取值 0-1000（代看描述同刻度，x/y 独立比例锚定屏幕全幅，含边界钳制）
   · 主帧像素：主帧等比缩到宽 1280（2026-12-26 修正契约），帧里量到的 (x,y) 直接传（内部 k=屏宽/1280）
+修饰键 --mod：shift/ctrl/alt/win，+ 联合（如 ctrl+shift）——click=扩选/多选，drag=按住拖，scroll=ctrl缩放
 ===CAPS_END==="""
 
 USAGE = {"hotkey": "hotkey 后跟键名序列，如：hotkey ctrl alt tab",
          "click": "坐标三选一：--region + --x --y（区域裁剪1:1）/ --nx --ny（0-1000归一化）/ --x --y（主帧像素）。",
          "move": "坐标三选一：--region + --x --y（区域裁剪1:1）/ --nx --ny（0-1000归一化）/ --x --y（主帧像素）。",
          "drag": "坐标三选一：--region + --x1 --y1 --x2 --y2（区域裁剪1:1）/ --nx1 --ny1 --nx2 --ny2（0-1000归一化）/"
-                 " --x1 --y1 --x2 --y2（主帧像素）。"}
+                 " --x1 --y1 --x2 --y2（主帧像素）。",
+         "scroll": "坐标三选一同 click（坐标可全省=当前光标处）：--region + --x --y / --nx --ny / --x --y。",
+         "seq": "每个子命令用引号包成一个参数，如：seq \"click --nx 500 --ny 300\" \"wait --duration 1.5\" "
+                "\"click --nx 600 --ny 400\"（≤10条，顺序执行首败即停，内层含引号换外层引号种类）。"}
 
 
 def _coerce(v, ty):

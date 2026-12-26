@@ -16,13 +16,19 @@ assemblies:
 命令表（CLI 风格，`--k v` 传参；文本含空格用引号）：
 
 ```
-skill_use("desktop-ops", "click --nx 500 --ny 300")               # 点击（0-1000归一化，推荐非视觉宿主；可加 --button right --double True）
+skill_use("desktop-ops", "click --nx 500 --ny 300 --mod shift")    # 按住修饰键点击（shift扩选/ctrl多选；--triple 三击选段落）
 skill_use("desktop-ops", "click --x 500 --y 300")                 # 点击（帧像素路径，视觉宿主用）
 skill_use("desktop-ops", "move --nx 500 --ny 300")                # 移动（悬停；也可 --x --y 帧像素）
 skill_use("desktop-ops", "drag --nx1 100 --ny1 100 --nx2 600 --ny2 400")  # 拖拽（归一化；或 --x1 --y1 --x2 --y2 帧像素）
 skill_use("desktop-ops", "key enter")                             # 单键（--presses 3 连按）
 skill_use("desktop-ops", 'type "hello world"')                    # 输入文本（中文自动走剪切板）
 skill_use("desktop-ops", "hotkey ctrl c")                         # 组合键（键名序列）
+skill_use("desktop-ops", "scroll --direction down --amount 3")     # 滚动（坐标省略=光标处；--mod ctrl=缩放）
+skill_use("desktop-ops", "hold_key win --duration 1.5")            # 按住键N秒（≤30s，保证释放）
+skill_use("desktop-ops", "mouse_down")                            # 光标处按下鼠标（move+down+move+up=复合拖拽）
+skill_use("desktop-ops", "wait --duration 2")                       # 原地等待（≤60s，返回后下一步投影带新帧）
+skill_use("desktop-ops", 'seq "click --nx 500 --ny 300" "wait --duration 1.5" "click --nx 600 --ny 400"')  # 批量连续执行
+skill_use("desktop-ops", "cursor_position")                        # 光标位置（屏幕/主帧/归一化三刻度）
 skill_use("desktop-ops", "clip_r")                                # 读剪切板
 skill_use("desktop-ops", 'clip_w --text "一段文字"')               # 写剪切板
 skill_use("desktop-ops", "wins")                                  # 窗口清单（标题|位置|前台标记）
@@ -83,8 +89,8 @@ region_del r1                                        # 用完即删！裁剪每�
 
 1. **看后操作**：任何键鼠动作前，确认目标在当前画面里可见；不可见先 `focus`（切窗）/ `hotkey win d`（回桌面）/ `hotkey alt tab`。
 2. **操作后验证**：点击后看下一帧——生效了才继续；没生效换策略（坐标偏了/加载慢）。
-3. **等待加载**：操作后画面未变，等 1~2 秒再看；窗口切稳后即可操作。
+3. **等待加载**：用 `wait --duration 2`（返回后下一步投影自带新帧——"等待"是真实动作而非口头承诺）；菜单→子项等强依赖序列优先 `seq "click ..." "wait --duration 1.5" "click ..."` 单次往返（首败即停，后续跳过）。
 4. **文本输入**：中文/复杂文本优先 `clip_w --text ...` + `hotkey ctrl v`（绕开输入法拦截）；纯 ASCII 可直接 `type`。
 5. **窗口定位优先 `focus --title`**（按标题模糊匹配），比点任务栏稳。
-6. **失败降级**：坐标点击无效 2 次换 keyboard 路线（tab 导航 + enter）；窗口找不到用 `wins` 核对标题。
+6. **失败降级**：坐标点击无效 2 次换 keyboard 路线（tab 导航 + enter）；窗口找不到用 `wins` 核对标题；滚动无效（某些应用吃键不吃滚轮）换 `key pagedown` / `key end`。
 7. **区域三步法**：主帧里看不清小字 → `region_add` 圈住目标 → 裁剪帧里 1:1 操作并看下一帧验证 → 完事 `region_del`。每步注入 = 主帧 + N 裁剪，闲置区域及时删，不囤积。
